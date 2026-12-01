@@ -42,8 +42,7 @@ The certificate resolver:
   ECDSA P-256 keypair, but callers can provide a compatible keypair
 - Issues either a self-signed certificate or a leaf certificate signed by a
   provided (private) CA
-- Embeds attestation evidence into the certificate using the
-  [`ra-tls`](https://github.com/Dstack-TEE/dstack/tree/master/ra-tls) crate
+- Embeds attestation evidence in a Dstack-compatible certificate extension
 - Renews the certificate after two-thirds of its validity period has passed
 - Reuses the same keypair for renewed certificates created by the same
   resolver instance
@@ -71,11 +70,10 @@ Certificates are issued with:
 - Subject alternative names containing the primary hostname plus any extra SANs
 - Usable for both server and client auth
 
-The attestation is embedded using the [`ra-tls`](https://github.com/Dstack-TEE/dstack/tree/master/ra-tls)
-certificate extension format. When verifying a certificate, this crate first
-tries to parse the [`ra-tls`](https://github.com/Dstack-TEE/dstack/tree/master/ra-tls)
-attestation payload directly. If that fails, it falls back to reading the
-custom attestation extension OID and parsing the JSON payload stored there.
+The resolver writes the Dstack V0 attestation extension
+(`1.3.6.1.4.1.62397.1.8`). The verifier also reads older certificates that
+store the JSON attestation message directly in the TDX quote extension
+(`1.3.6.1.4.1.62397.1.1`).
 
 ## Relationship to `nested-tls`
 
