@@ -14,12 +14,8 @@ pub use attestation::{
     AttestationVerifier,
     PlatformMetadata,
 };
-use ra_tls::{
-    attestation::{Attestation, AttestationQuote, VersionedAttestation},
-    cert::CertRequest,
-    rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256},
-};
-pub use ra_tls::{cert::CaCert, rcgen};
+pub use rcgen;
+use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::{
     CertificateError,
     DigitallySignedStruct,
@@ -54,6 +50,16 @@ use rustls::{
 use sha2::{Digest as _, Sha512};
 use thiserror::Error;
 use x509_parser::{certificate::X509Certificate, oid_registry::Oid};
+
+mod certificate;
+pub use certificate::CaCert;
+use certificate::{
+    TDX_QUOTE_OID,
+    VERSIONED_ATTESTATION_OID,
+    attestation_extension,
+    decode_versioned_attestation,
+    leaf_params,
+};
 
 /// How long to wait before re-trying certificate renewal on failure
 #[cfg(not(test))]
@@ -154,29 +160,19 @@ impl AttestedCertificateResolver {
         let now = SystemTime::now();
         let not_after = now + certificate_validity_duration;
 
-        let attestation = Self::create_attestation_payload(
-            pubkey,
-            now,
-            not_after,
-            subject,
-            attestation_generator,
-        )?;
-
-        let cert_request = CertRequest::builder()
-            .key(key_pair)
-            .subject(subject)
-            .alt_names(subject_alt_names)
-            .not_before(now)
-            .not_after(not_after)
-            .usage_server_auth(true)
-            .usage_client_auth(true)
-            .attestation(&attestation)
-            .build();
+        let report_data = create_report_data(pubkey, now, not_after, subject.as_bytes())?;
+        let attestation = attestation_generator.generate_attestation(report_data)?;
+        let mut params = leaf_params(subject, subject_alt_names, now, not_after)
+            .map_err(AttestedTlsError::CertificateParams)?;
+        params
+            .custom_extensions
+            .push(attestation_extension(serde_json::to_vec(&attestation)?, report_data));
 
         let leaf = match ca {
-            Some(ca) => ca.sign(cert_request).map_err(AttestedTlsError::RaTls)?,
-            None => cert_request.self_signed().map_err(AttestedTlsError::RaTls)?,
-        };
+            Some(ca) => ca.sign(params, key_pair),
+            None => params.self_signed(key_pair),
+        }
+        .map_err(AttestedTlsError::CertificateSigning)?;
 
         let mut chain = vec![leaf.der().to_vec().into()];
         if let Some(ca) = ca {
@@ -194,33 +190,6 @@ impl AttestedCertificateResolver {
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
 
         Ok(provider.key_provider.load_private_key(private_key)?)
-    }
-
-    /// Create an attestation, and format it to be used in certificate
-    /// extension
-    fn create_attestation_payload(
-        pubkey: Vec<u8>,
-        not_before: SystemTime,
-        not_after: SystemTime,
-        subject: &str,
-        attestation_generator: &AttestationGenerator,
-    ) -> Result<VersionedAttestation, AttestedTlsError> {
-        let report_data = create_report_data(pubkey, not_before, not_after, subject.as_bytes())?;
-        let attestation = attestation_generator.generate_attestation(report_data)?;
-        Ok(VersionedAttestation::V0 {
-            attestation: Attestation {
-                quote: ra_tls::attestation::AttestationQuote::DstackTdx(
-                    ra_tls::attestation::TdxQuote {
-                        quote: serde_json::to_vec(&attestation)?,
-                        event_log: Vec::new(),
-                    },
-                ),
-                runtime_events: Vec::new(),
-                report_data,
-                config: String::new(),
-                report: (),
-            },
-        })
     }
 
     /// Start a loop which periodically renews the certificate
@@ -536,30 +505,40 @@ impl AttestedCertificateVerifier {
     pub fn extract_custom_attestation_from_cert(
         cert: &X509Certificate<'_>,
     ) -> Result<AttestationExchangeMessage, rustls::Error> {
-        if let Ok(Some(VersionedAttestation::V0 { attestation })) =
-            ra_tls::attestation::from_cert(cert) &&
-            let AttestationQuote::DstackTdx(tdx_quote) = attestation.quote
+        if let Ok(Some(payload)) =
+            Self::attestation_extension_bytes(cert, VERSIONED_ATTESTATION_OID) &&
+            let Ok(quote) = decode_versioned_attestation(&payload)
         {
-            return serde_json::from_slice::<AttestationExchangeMessage>(&tdx_quote.quote).map_err(
-                |err| {
-                    rustls::Error::General(format!(
-                        "Failed to parse AttestationExchangeMessage: {err:?}"
-                    ))
-                },
-            );
+            return serde_json::from_slice::<AttestationExchangeMessage>(&quote).map_err(|err| {
+                rustls::Error::General(format!(
+                    "Failed to parse AttestationExchangeMessage: {err:?}"
+                ))
+            });
         }
 
-        // If that fails, extract and parse the extension
-        let oid = Oid::from(ra_tls::oids::PHALA_RATLS_TDX_QUOTE)
-            .map_err(|err| rustls::Error::General(format!("invalid attestation OID: {err:?}")))?;
-        let ext = cert
-            .get_extension_unique(&oid)
-            .map_err(|err| Self::bad_encoding(format!("invalid attestation extension: {err}")))?
+        // Older certificates carry the JSON payload directly in the quote
+        // extension.
+        let payload = Self::attestation_extension_bytes(cert, TDX_QUOTE_OID)?
             .ok_or_else(|| Self::bad_encoding("missing attestation extension"))?;
-        let payload = yasna::parse_der(ext.value, |reader| reader.read_bytes())
-            .map_err(|err| Self::bad_encoding(format!("invalid attestation DER payload: {err}")))?;
         serde_json::from_slice(&payload)
             .map_err(|err| Self::bad_encoding(format!("invalid attestation JSON payload: {err}")))
+    }
+
+    fn attestation_extension_bytes(
+        cert: &X509Certificate<'_>,
+        oid: &[u64],
+    ) -> Result<Option<Vec<u8>>, rustls::Error> {
+        let oid = Oid::from(oid)
+            .map_err(|err| rustls::Error::General(format!("invalid attestation OID: {err:?}")))?;
+        let Some(ext) = cert
+            .get_extension_unique(&oid)
+            .map_err(|err| Self::bad_encoding(format!("invalid attestation extension: {err}")))?
+        else {
+            return Ok(None);
+        };
+        yasna::parse_der(ext.value, |reader| reader.read_bytes())
+            .map(Some)
+            .map_err(|err| Self::bad_encoding(format!("invalid attestation DER payload: {err}")))
     }
 
     /// Given a certificate, return the attestation report input data based
@@ -1017,12 +996,13 @@ pub enum AttestedTlsError {
     CertificateKeyGeneration(#[source] rcgen::Error),
     #[error("Failed to build certificate parameters: {0}")]
     CertificateParams(#[source] rcgen::Error),
-    #[error("Failed to self-sign certificate: {0}")]
+    #[error("Failed to sign certificate: {0}")]
     CertificateSigning(#[source] rcgen::Error),
     #[error("Failed to build certificate verifier: {0}")]
     VerifierBuilder(#[source] VerifierBuilderError),
     #[error("Certificate generation: {0}")]
-    RcGen(#[from] ra_tls::rcgen::Error),
+    RcGen(#[from] rcgen::Error),
+    /// Retained for callers matching errors from earlier versions.
     #[error("RA-TLS: {0}")]
     RaTls(#[source] anyhow::Error),
     #[error("Rustls: {0}")]
@@ -1047,13 +1027,7 @@ mod tests {
     };
 
     use mock_tdx::mock_pcs::{MockPcsConfig, spawn_mock_pcs_server};
-    use ra_tls::rcgen::{
-        BasicConstraints,
-        CertificateParams,
-        IsCa,
-        KeyPair,
-        PKCS_ECDSA_P256_SHA256,
-    };
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256};
     use rustls::{
         CertificateError,
         ClientConfig,
@@ -1640,16 +1614,15 @@ mod tests {
         let key_pair = KeyPair::try_from(resolver.state.key_pair_der.clone()).unwrap();
         let replay_name = "bar".to_string();
         let replay_alt_names = vec![replay_name.clone()];
-        let replayed_cert_request = CertRequest::builder()
-            .key(&key_pair)
-            .subject(&replay_name)
-            .alt_names(&replay_alt_names)
-            .not_before(SystemTime::UNIX_EPOCH + Duration::from_secs(not_before))
-            .not_after(SystemTime::UNIX_EPOCH + Duration::from_secs(not_after))
-            .usage_server_auth(true)
-            .usage_client_auth(true)
-            .build();
-        let replayed_cert = replayed_cert_request.self_signed().unwrap();
+        let replayed_cert = leaf_params(
+            &replay_name,
+            &replay_alt_names,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(not_before),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(not_after),
+        )
+        .unwrap()
+        .self_signed(&key_pair)
+        .unwrap();
         let replayed_cert =
             AttestedCertificateVerifier::parse_x509_certificate(replayed_cert.der()).unwrap();
         let (replayed_report_data, replayed_not_after) =

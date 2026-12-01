@@ -2,10 +2,13 @@
 use std::sync::{Arc, OnceLock};
 
 use attestation::{AttestationGenerator, AttestationType, AttestationVerifier};
-use attested_tls::{AttestedCertificateResolver, AttestedCertificateVerifier};
+use attested_tls::{
+    AttestedCertificateResolver,
+    AttestedCertificateVerifier,
+    rcgen::{self, KeyPair, PKCS_ECDSA_P256_SHA256},
+};
 use mock_tdx::mock_pcs::{MockPcsConfig, spawn_mock_pcs_server};
 use nested_tls::{client::NestingTlsConnector, server::NestingTlsAcceptor};
-use ra_tls::rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::{
     ClientConfig,
     RootCertStore,
@@ -65,10 +68,8 @@ async fn nested_tls_uses_attested_tls_for_inner_session() {
 fn plain_tls_config_pair(provider: Arc<CryptoProvider>) -> (ServerConfig, ClientConfig) {
     let subject_name = "localhost";
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut params = ra_tls::rcgen::CertificateParams::new(vec![subject_name.to_string()]).unwrap();
-    params
-        .subject_alt_names
-        .push(ra_tls::rcgen::SanType::DnsName(subject_name.try_into().unwrap()));
+    let mut params = rcgen::CertificateParams::new(vec![subject_name.to_string()]).unwrap();
+    params.subject_alt_names.push(rcgen::SanType::DnsName(subject_name.try_into().unwrap()));
     let cert = params.self_signed(&key).unwrap();
     let cert_der: CertificateDer<'static> = cert.der().clone();
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));

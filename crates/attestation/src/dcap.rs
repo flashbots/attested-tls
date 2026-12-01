@@ -263,6 +263,7 @@ pub fn get_quote_input_data(report: &Report) -> [u8; 64] {
     match report {
         Report::TD10(r) => r.report_data,
         Report::TD15(r) => r.base.report_data,
+        Report::TD15Ex(r) => r.base.base.report_data,
         Report::SgxEnclave(r) => r.report_data,
     }
 }
@@ -288,10 +289,35 @@ pub enum DcapVerificationError {
 
 #[cfg(test)]
 mod tests {
+    use dcap_qvl::quote::{TDReport15, TDReport15Ex};
     use mock_tdx::{MockPcsConfig, spawn_mock_pcs_server};
 
     use super::*;
     use crate::measurements::MeasurementPolicy;
+
+    #[test]
+    fn td15ex_extracts_base_report_data_and_measurements() {
+        let mut quote =
+            Quote::parse(include_bytes!("../test-assets/dcap-tdx-1766059550570652607")).unwrap();
+        let base = *quote.report.as_td10().unwrap();
+        let measurements = MultiMeasurements::from_dcap_qvl_quote(&quote).unwrap();
+        quote.report = Report::TD15Ex(TDReport15Ex {
+            base: TDReport15 { base, tee_tcb_svn2: [0; 16], mr_service_td: [0; 48] },
+            vmid: 0,
+            td_id: [0; 32],
+            dev_info: [0; 48],
+            init_service_td_hash: [0; 48],
+            init_service_td_attributes: [0; 8],
+            init_cpu_svn: [0; 16],
+            init_tee_tcb_svn: [0; 16],
+            init_tee_fmspc: [0; 12],
+            cur_service_td_hash: [0; 48],
+            cur_service_td_attributes: [0; 8],
+        });
+
+        assert_eq!(get_quote_input_data(&quote.report), base.report_data);
+        assert_eq!(MultiMeasurements::from_dcap_qvl_quote(&quote).unwrap(), measurements);
+    }
 
     #[test]
     fn test_dcap_verify() {
