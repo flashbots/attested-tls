@@ -6,7 +6,17 @@ use std::{
 use dcap_qvl::{
     QuoteCollateralV3,
     intel::{PckExtension, parse_pck_extension},
-    tcb_info::{Tcb, TcbComponents, TcbInfo, TcbLevel, TcbStatus, TdxModule},
+    tcb_info::{
+        Tcb,
+        TcbComponents,
+        TcbInfo,
+        TcbLevel,
+        TcbStatus,
+        TdxModule,
+        TdxModuleIdentity,
+        TdxModuleTcb,
+        TdxModuleTcbLevel,
+    },
 };
 use p256::{
     SecretKey,
@@ -160,7 +170,7 @@ fn refresh_dcap_fixtures() -> Result<(), Box<dyn std::error::Error>> {
     let tcb_signer_key = key_pair_from_secret(TCB_SIGNER_SK)?;
     let tcb_signer_params =
         end_entity_params(TCB_SIGNER_CN, validity.not_before, validity.not_after, 3)?;
-    let tcb_signer = tcb_signer_params.signed_by(&tcb_signer_key, &tcb_ca)?;
+    let tcb_signer = tcb_signer_params.signed_by(&tcb_signer_key, &root)?;
 
     let pck_key = key_pair_from_secret(PCK_SK)?;
     let mut pck_params = end_entity_params(PCK_CN, validity.not_before, validity.not_after, 4)?;
@@ -198,7 +208,7 @@ fn refresh_dcap_fixtures() -> Result<(), Box<dyn std::error::Error>> {
     let qe_identity_signature = sign_raw_p256(&tcb_signing_key, qe_identity_json.as_bytes());
 
     let pck_chain_pem = format!("{}{}", pck_cert.pem(), root.pem());
-    let tcb_signer_chain_pem = format!("{}{}{}", tcb_signer.pem(), tcb_ca.pem(), root.pem());
+    let tcb_signer_chain_pem = format!("{}{}", tcb_signer.pem(), root.pem());
 
     let collateral = QuoteCollateralV3 {
         pck_crl_issuer_chain: format!("{}{}", tcb_ca.pem(), root.pem()),
@@ -254,10 +264,28 @@ fn mock_tcb_info(
     not_after: OffsetDateTime,
     pck_extension: &PckExtension,
 ) -> TcbInfo {
+    let issue_date = not_before.format(&time::format_description::well_known::Rfc3339).unwrap();
+    let tdx_module = TdxModule {
+        mrsigner: "00".repeat(48),
+        attributes: "00".repeat(8),
+        attributes_mask: "FF".repeat(8),
+    };
+    let tdx_module_identity = TdxModuleIdentity {
+        id: format!("TDX_{:02X}", TDX_TCB_SVN[1]),
+        mrsigner: tdx_module.mrsigner.clone(),
+        attributes: tdx_module.attributes.clone(),
+        attributes_mask: tdx_module.attributes_mask.clone(),
+        tcb_levels: vec![TdxModuleTcbLevel {
+            tcb: TdxModuleTcb { isvsvn: TDX_TCB_SVN[0] },
+            tcb_date: issue_date.clone(),
+            tcb_status: TcbStatus::UpToDate,
+            advisory_ids: Vec::new(),
+        }],
+    };
     TcbInfo {
         id: "TDX".to_string(),
         version: 3,
-        issue_date: not_before.format(&time::format_description::well_known::Rfc3339).unwrap(),
+        issue_date: issue_date.clone(),
         next_update: not_after.format(&time::format_description::well_known::Rfc3339).unwrap(),
         fmspc: hex::encode_upper(pck_extension.fmspc),
         pce_id: hex::encode_upper(&pck_extension.pce_id),
@@ -273,16 +301,12 @@ fn mock_tcb_info(
                 tdx_components: TDX_TCB_SVN.into_iter().map(|svn| TcbComponents { svn }).collect(),
                 pce_svn: pck_extension.pce_svn,
             },
-            tcb_date: not_before.format(&time::format_description::well_known::Rfc3339).unwrap(),
+            tcb_date: issue_date,
             tcb_status: TcbStatus::UpToDate,
             advisory_ids: Vec::new(),
         }],
-        tdx_module: Some(TdxModule {
-            mrsigner: "00".repeat(48),
-            attributes: "00".repeat(8),
-            attributes_mask: "FF".repeat(8),
-        }),
-        tdx_module_identities: Vec::new(),
+        tdx_module: Some(tdx_module),
+        tdx_module_identities: vec![tdx_module_identity],
     }
 }
 

@@ -12,7 +12,6 @@ use std::{
 
 use attest_measure::dcap::expected_dcap_registers;
 use attest_types::{AttestationType as ImageAttestationType, DcapImageHashes, PlatformMetadata};
-use dcap_qvl::quote::Report;
 use http::{HeaderValue, header::InvalidHeaderValue, uri::InvalidUri};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -224,13 +223,7 @@ impl MultiMeasurements {
     pub fn from_dcap_qvl_quote(
         quote: &dcap_qvl::quote::Quote,
     ) -> Result<Self, DcapVerificationError> {
-        let report = match quote.report {
-            Report::TD10(report) => report,
-            Report::TD15(report) => report.base,
-            Report::SgxEnclave(_) => {
-                return Err(DcapVerificationError::SgxNotSupported);
-            }
-        };
+        let report = quote.report.as_td10().ok_or(DcapVerificationError::SgxNotSupported)?;
         Ok(Self::Dcap(DcapMeasurements::new(
             report.mr_td,
             report.rt_mr0,
