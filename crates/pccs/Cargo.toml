@@ -19,14 +19,11 @@ serde = "1.0.228"
 serde_json = "1.0.145"
 anyhow = "1.0.100"
 reqwest = { workspace = true }
-# No provider feature: only the process-default lookup is needed here — which
-# crypto provider backs it stays the application's choice.
-rustls = { workspace = true, default-features = false }
+rustls = { workspace = true, default-features = false, features = ["aws_lc_rs"] }
+rustls-platform-verifier = "0.7"
 x509-parser = "0.18.0"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
 mock-tdx = { workspace = true }
-# Tests exercise real TLS fetches against local mock servers, so they install
-# a concrete provider.
-rustls = { workspace = true, default-features = false, features = ["aws_lc_rs"] }
+rcgen = { version = "0.14.7", default-features = false, features = ["aws_lc_rs"] }

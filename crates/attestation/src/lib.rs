@@ -398,6 +398,7 @@ pub struct AttestationVerifierBuilder {
     collateral_source: CollateralSource,
     /// Whether and how DCAP collateral is cached in process
     cache_policy: CachePolicy,
+    require_hybrid_collateral_tls: bool,
     /// A dynamic measurement policy file or URL
     dynamic_measurement_policy: Option<String>,
     dump_dcap_quotes: bool,
@@ -405,12 +406,17 @@ pub struct AttestationVerifierBuilder {
 
 impl AttestationVerifierBuilder {
     pub fn build(self) -> AttestationVerifier {
+        let internal_pccs = if self.require_hybrid_collateral_tls {
+            Pccs::new_with_hybrid_tls(self.collateral_source, self.cache_policy)
+        } else {
+            Pccs::new(self.collateral_source, self.cache_policy)
+        };
         let verifier = AttestationVerifier {
             measurement_policy: Arc::new(RwLock::new(MeasurementPolicyState::new(
                 self.measurement_policy,
             ))),
             dump_dcap_quotes: self.dump_dcap_quotes,
-            internal_pccs: Pccs::new(self.collateral_source, self.cache_policy),
+            internal_pccs,
             known_gcp_firmware: GcpFirmwareCache::new(),
             gcp_provenance_checker: GcpProvenanceChecker::new(),
             dynamic_measurement_policy: self.dynamic_measurement_policy,
@@ -446,6 +452,13 @@ impl AttestationVerifierBuilder {
         self
     }
 
+    /// Requires HTTPS with TLS 1.3 and X25519MLKEM768 for DCAP collateral
+    /// fetches. The remote PCS or PCCS must support this group.
+    pub fn with_hybrid_collateral_tls(mut self) -> Self {
+        self.require_hybrid_collateral_tls = true;
+        self
+    }
+
     /// Configures whether and how DCAP collateral is cached in process.
     ///
     /// The default is [`CachePolicy::Passthrough`].
@@ -472,6 +485,7 @@ impl AttestationVerifier {
             measurement_policy,
             collateral_source: CollateralSource::IntelPcs { subscription_key: None },
             cache_policy: CachePolicy::Passthrough,
+            require_hybrid_collateral_tls: false,
             dump_dcap_quotes: false,
             dynamic_measurement_policy: None,
         }

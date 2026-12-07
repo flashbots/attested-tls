@@ -23,6 +23,8 @@ use reqwest::{
     header::{HeaderValue, InvalidHeaderValue},
     redirect::Policy,
 };
+use rustls::{ClientConfig, ConfigBuilder, WantsVerifier, crypto::aws_lc_rs};
+use rustls_platform_verifier::BuilderVerifierExt;
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
@@ -97,10 +99,11 @@ type SharedCollateralClient = CollateralClient<DefaultConfig, SharedReqwestHttp>
 
 /// DCAP collateral source with optional caching and background refresh.
 ///
-/// Fetching runs over rustls-backed HTTP, so the application must install a
+/// With [`Pccs::new`], the application must install a
 /// process-level rustls [crypto provider] before collateral can be fetched,
 /// e.g. `rustls::crypto::aws_lc_rs::default_provider().install_default()`.
 /// Without one, fetches fail with [`PccsError::MissingCryptoProvider`].
+/// [`Pccs::new_with_hybrid_tls`] uses its own provider.
 ///
 /// [crypto provider]: https://github.com/rustls/rustls#cryptography-providers
 #[derive(Clone)]
@@ -143,26 +146,46 @@ impl Pccs {
     /// initial fetch task and therefore requires an active Tokio
     /// runtime.
     pub fn new(source: CollateralSource, cache: CachePolicy) -> Self {
+        Self::new_with_transport(source, cache, None)
+    }
+
+    /// Fetches collateral only over HTTPS with TLS 1.3 and X25519MLKEM768.
+    /// Each remote endpoint must support the hybrid group, including any
+    /// endpoint reached through an HTTPS redirect.
+    pub fn new_with_hybrid_tls(source: CollateralSource, cache: CachePolicy) -> Self {
+        let tls = hybrid_tls_builder()
+            .with_platform_verifier()
+            .expect("failed to configure platform certificate verification")
+            .with_no_client_auth();
+        Self::new_with_transport(source, cache, Some(tls))
+    }
+
+    fn new_with_transport(
+        source: CollateralSource,
+        cache: CachePolicy,
+        hybrid_tls: Option<ClientConfig>,
+    ) -> Self {
         let (url, subscription_key) = match source {
             CollateralSource::IntelPcs { subscription_key } => {
                 (PCS_URL.to_string(), subscription_key)
             }
             CollateralSource::Pccs { url } => (url, None),
         };
-        Self::new_with_endpoint(url, subscription_key, cache)
+        Self::new_with_endpoint(url, subscription_key, cache, hybrid_tls)
     }
 
     fn new_with_endpoint(
         url: String,
         subscription_key: Option<String>,
         cache: CachePolicy,
+        hybrid_tls: Option<ClientConfig>,
     ) -> Self {
         let url = url
             .trim_end_matches('/')
             .trim_end_matches("/sgx/certification/v4")
             .trim_end_matches("/tdx/certification/v4")
             .to_string();
-        let http_client = SharedReqwestHttp::new(&url, subscription_key);
+        let http_client = SharedReqwestHttp::new(&url, subscription_key, hybrid_tls);
         let collateral_client = CollateralClient::new(http_client.clone(), url.clone());
 
         match cache {
@@ -552,7 +575,7 @@ impl Pccs {
         // Without a process-level crypto provider, building the reqwest
         // client panics; error instead, so the pre-warm task logs a warning
         // rather than dumping a panic backtrace.
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
+        if !self.http_client.hybrid_tls && rustls::crypto::CryptoProvider::get_default().is_none() {
             return Err(PccsError::MissingCryptoProvider);
         }
 
@@ -567,6 +590,14 @@ impl Pccs {
     }
 }
 
+fn hybrid_tls_builder() -> ConfigBuilder<ClientConfig, WantsVerifier> {
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768];
+    ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("AWS-LC supports TLS 1.3 with X25519MLKEM768")
+}
+
 /// An HTTP client shared used by [CollateralClient] and to fetch FMSPCs
 /// during pre-warm
 #[derive(Clone)]
@@ -575,16 +606,28 @@ struct SharedReqwestHttp {
     authenticated_client: Option<reqwest::Client>,
     subscription_key_origin: Option<Url>,
     subscription_key: Option<String>,
+    hybrid_tls: bool,
 }
 
 impl SharedReqwestHttp {
-    fn new(base_url: &str, subscription_key: Option<String>) -> Self {
+    fn new(
+        base_url: &str,
+        subscription_key: Option<String>,
+        hybrid_tls: Option<ClientConfig>,
+    ) -> Self {
         let subscription_key_origin =
             subscription_key.as_ref().and_then(|_| Url::parse(base_url).ok());
-        let authenticated_client = subscription_key.as_ref().map(|_| {
-            reqwest::Client::builder()
+        let client_builder = || {
+            let builder = reqwest::Client::builder()
                 .connect_timeout(PCCS_HTTP_CONNECT_TIMEOUT)
-                .timeout(Duration::from_secs(PCCS_HTTP_TIMEOUT_SECS))
+                .timeout(Duration::from_secs(PCCS_HTTP_TIMEOUT_SECS));
+            match &hybrid_tls {
+                Some(tls) => builder.https_only(true).tls_backend_preconfigured(tls.clone()),
+                None => builder,
+            }
+        };
+        let authenticated_client = subscription_key.as_ref().map(|_| {
+            client_builder()
                 .redirect(Policy::custom(|attempt| {
                     let same_origin_redirect = attempt
                         .previous()
@@ -603,14 +646,11 @@ impl SharedReqwestHttp {
         });
 
         Self {
-            client: reqwest::Client::builder()
-                .connect_timeout(PCCS_HTTP_CONNECT_TIMEOUT)
-                .timeout(Duration::from_secs(PCCS_HTTP_TIMEOUT_SECS))
-                .build()
-                .expect("failed to build HTTP client"),
+            client: client_builder().build().expect("failed to build HTTP client"),
             authenticated_client,
             subscription_key_origin,
             subscription_key,
+            hybrid_tls: hybrid_tls.is_some(),
         }
     }
 
@@ -1078,6 +1118,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hybrid_tls_rejects_plain_http() {
+        let pccs = Pccs::new_with_hybrid_tls(
+            CollateralSource::Pccs { url: "http://127.0.0.1:1".to_string() },
+            CachePolicy::Passthrough,
+        );
+        let Err(PccsError::Reqwest(error)) = pccs.fetch_fmspcs().await else {
+            panic!("expected an HTTPS-only request error");
+        };
+        assert!(error.is_builder(), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn both_collateral_clients_require_hybrid_tls() {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let tls = hybrid_tls_builder().with_root_certificates(roots).with_no_client_auth();
+
+        for subscription_key in [None, Some("hybrid-key")] {
+            for server_group in [aws_lc_rs::kx_group::X25519MLKEM768, aws_lc_rs::kx_group::X25519] {
+                let supports_hybrid = server_group.name() == rustls::NamedGroup::X25519MLKEM768;
+                let mut provider = aws_lc_rs::default_provider();
+                provider.kx_groups = vec![server_group];
+                let server_tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        vec![cert.der().clone()],
+                        signing_key.serialize_der().try_into().unwrap(),
+                    )
+                    .unwrap();
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let base_url =
+                    format!("https://localhost:{}", listener.local_addr().unwrap().port());
+                let server = thread::spawn(move || {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut tls = rustls::ServerConnection::new(Arc::new(server_tls)).unwrap();
+                    if !supports_hybrid {
+                        assert!(tls.complete_io(&mut socket).is_err());
+                        return;
+                    }
+                    tls.complete_io(&mut socket).unwrap();
+                    assert_eq!(
+                        tls.negotiated_key_exchange_group().unwrap().name(),
+                        rustls::NamedGroup::X25519MLKEM768
+                    );
+                    let mut stream = rustls::Stream::new(&mut tls, &mut socket);
+                    let mut request = [0; 4096];
+                    let read = stream.read(&mut request).unwrap();
+                    let request = String::from_utf8_lossy(&request[..read]).to_ascii_lowercase();
+                    assert_eq!(
+                        request.contains("ocp-apim-subscription-key: hybrid-key"),
+                        subscription_key.is_some()
+                    );
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                    stream.flush().unwrap();
+                });
+                let http = SharedReqwestHttp::new(
+                    &base_url,
+                    subscription_key.map(str::to_string),
+                    Some(tls.clone()),
+                );
+                let result = http.get(&base_url).await;
+                assert_eq!(
+                    result.map(|response| response.status).ok(),
+                    supports_hybrid.then_some(200)
+                );
+                server.join().unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn authenticated_client_does_not_follow_cross_origin_redirects() {
         let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let redirect_addr = redirect_listener.local_addr().unwrap();
@@ -1098,7 +1218,7 @@ mod tests {
         });
 
         let base_url = format!("http://{redirect_addr}");
-        let client = SharedReqwestHttp::new(&base_url, Some("redirect-key".to_string()));
+        let client = SharedReqwestHttp::new(&base_url, Some("redirect-key".to_string()), None);
         let response = client.request(&base_url).unwrap().send().await.unwrap();
 
         assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
@@ -1135,7 +1255,7 @@ mod tests {
         });
 
         let base_url = format!("http://{addr}");
-        let client = SharedReqwestHttp::new(&base_url, Some("redirect-key".to_string()));
+        let client = SharedReqwestHttp::new(&base_url, Some("redirect-key".to_string()), None);
         let result =
             tokio::time::timeout(Duration::from_secs(2), client.request(&base_url).unwrap().send())
                 .await;
@@ -1295,6 +1415,7 @@ mod tests {
             mock.base_url.clone(),
             Some("refresh-key".to_string()),
             CachePolicy::OnDemand,
+            None,
         );
         let (_, is_fresh) =
             pccs.get_collateral(fmspc.clone(), "processor", initial_now as u64).await.unwrap();
@@ -1342,6 +1463,7 @@ mod tests {
             mock.base_url.clone(),
             Some("prewarm-key".to_string()),
             CachePolicy::Prewarmed,
+            None,
         );
         let summary =
             tokio::time::timeout(Duration::from_secs(5), pccs.ready()).await.unwrap().unwrap();
