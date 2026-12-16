@@ -16,7 +16,6 @@ use dcap_qvl::quote::Report;
 use http::{HeaderValue, header::InvalidHeaderValue, uri::InvalidUri};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::warn;
 
 use crate::{
     AttestationError,
@@ -351,7 +350,10 @@ impl MeasurementPolicy {
     /// Given an attestation type and set of measurements, check whether
     /// they are acceptable.
     ///
-    /// On success, returns the matched measurements.
+    /// Returns the first matching record's measurements. If no record
+    /// matches, returns the first evaluation error, or
+    /// [`AttestationError::MeasurementsNotAccepted`] if all checks
+    /// completed.
     pub fn check_measurement(
         &self,
         measurements: &MultiMeasurements,
@@ -378,40 +380,39 @@ impl MeasurementPolicy {
                 MultiMeasurements::NoAttestation => AttestationType::None,
             });
 
-        self.accepted_measurements
-            .iter()
-            .find(|measurement_record| match measurements {
-                _ if !measurement_record.attestation_type.accepts(actual_attestation_type) => false,
-                MultiMeasurements::Dcap(dcap_measurements) => {
-                    match &measurement_record.measurements {
-                        ExpectedMeasurements::Dcap(expected) => {
-                            // All measurements in our policy must be given
-                            // and must match
-                            for (k, v) in expected.iter() {
-                                let actual_value = dcap_measurements.get(k);
-                                if !v.iter().any(|v| actual_value == v) {
-                                    return false;
-                                }
-                            }
-                            true
+        // A failed reconstruction must not prevent a later alternative from
+        // matching.
+        let mut first_error = None;
+        for record in &self.accepted_measurements {
+            if !record.attestation_type.accepts(actual_attestation_type) {
+                continue;
+            }
+            let matches = match (measurements, &record.measurements) {
+                (MultiMeasurements::Dcap(actual), ExpectedMeasurements::Dcap(expected)) => {
+                    expected.iter().all(|(register, values)| values.contains(actual.get(register)))
+                }
+                (MultiMeasurements::Dcap(actual), ExpectedMeasurements::Image(image)) => {
+                    match compare_portable_dcap_measurement(
+                        image,
+                        actual,
+                        platform_metadata,
+                        known_gcp_firmware,
+                    ) {
+                        Ok(matches) => matches,
+                        Err(err) => {
+                            first_error.get_or_insert(err);
+                            continue;
                         }
-                        ExpectedMeasurements::Image(image_hashes) => {
-                            compare_portable_dcap_measurement(
-                                image_hashes,
-                                dcap_measurements,
-                                platform_metadata,
-                                known_gcp_firmware,
-                            )
-                        }
-                        ExpectedMeasurements::NoAttestation => false,
                     }
                 }
-                MultiMeasurements::NoAttestation => {
-                    matches!(measurement_record.measurements, ExpectedMeasurements::NoAttestation)
-                }
-            })
-            .map(|measurement_record| measurement_record.measurements.clone())
-            .ok_or(AttestationError::MeasurementsNotAccepted)
+                (MultiMeasurements::NoAttestation, ExpectedMeasurements::NoAttestation) => true,
+                _ => false,
+            };
+            if matches {
+                return Ok(record.measurements.clone());
+            }
+        }
+        Err(first_error.unwrap_or(AttestationError::MeasurementsNotAccepted))
     }
 
     /// Whether or not we require attestation
@@ -668,16 +669,15 @@ impl MeasurementPolicy {
 /// Checks a set of DCAP measurement values against a set of OS image hashes
 /// and platform metadata.
 ///
-/// Returns true if the given measurements match the expected ones,
-/// otherwise logs a warning and returns false.
+/// Returns an error if firmware lookup or register reconstruction fails.
 pub(crate) fn compare_portable_dcap_measurement(
     image_hashes: &DcapImageHashes,
     dcap_measurements: &DcapMeasurements,
     platform_metadata: Option<&PlatformMetadata>,
     known_gcp_firmware: Option<&GcpFirmwareCache>,
-) -> bool {
-    let Some(platform_metadata) = &platform_metadata else {
-        return false;
+) -> Result<bool, AttestationError> {
+    let Some(platform_metadata) = platform_metadata else {
+        return Ok(false);
     };
 
     // Trusted firmware is needed to reconstruct MRTD and RTMR0. GCP
@@ -687,69 +687,43 @@ pub(crate) fn compare_portable_dcap_measurement(
         ImageAttestationType::GcpTdx => {
             let mrtd = dcap_measurements.get(&DcapMeasurementRegister::MRTD);
 
-            let result = if let Some(cache) = known_gcp_firmware {
-                cache.get_or_fetch(*mrtd)
+            if let Some(cache) = known_gcp_firmware {
+                cache.get_or_fetch(*mrtd)?
             } else {
-                fetch_firmware(*mrtd)
-            };
-            match result {
-                Ok(firmware) => Some(firmware),
-                Err(err) => {
-                    warn!(
-                        "Could not match image hash measurement - failed to fetch or verify Google firmware: {err:?}"
-                    );
-                    return false;
-                }
+                fetch_firmware(*mrtd)?
             }
         }
         ImageAttestationType::SelfHostedTdx => {
             let mrtd = *dcap_measurements.get(&DcapMeasurementRegister::MRTD);
-            match firmware_for_mrtd(mrtd) {
-                Some(firmware) => Some(firmware),
-                None => {
-                    warn!(
-                        "Could not match image hash measurement - self-hosted MRTD {} is not trusted",
-                        hex::encode(mrtd)
-                    );
-                    return false;
-                }
-            }
+            firmware_for_mrtd(mrtd).ok_or(AttestationError::UntrustedFirmware(mrtd))?
         }
-
-        _ => return false,
+        _ => return Ok(false),
     };
 
-    // Compute expect measurements
     let expected_measurements =
-        match expected_dcap_registers(image_hashes, platform_metadata, firmware.as_ref()) {
-            Ok(expected) => expected,
-            Err(err) => {
-                warn!("Failed to compute expected DCAP registers: {err:?}");
-                return false;
-            }
-        };
+        expected_dcap_registers(image_hashes, platform_metadata, Some(&firmware))?;
 
     if expected_measurements.mrtd.is_some_and(|expected_mrtd| {
         dcap_measurements.get(&DcapMeasurementRegister::MRTD) != &expected_mrtd
     }) {
-        return false;
+        return Ok(false);
     }
 
     if expected_measurements.rtmr0.is_some_and(|expected_rtmr0| {
         dcap_measurements.get(&DcapMeasurementRegister::RTMR0) != &expected_rtmr0
     }) {
-        return false;
+        return Ok(false);
     }
 
     if dcap_measurements.get(&DcapMeasurementRegister::RTMR1) != &expected_measurements.rtmr1 {
-        return false;
+        return Ok(false);
     }
 
     if dcap_measurements.get(&DcapMeasurementRegister::RTMR2) != &expected_measurements.rtmr2 {
-        return false;
+        return Ok(false);
     }
 
-    true
+    Ok(true)
 }
 
 /// An error when converting measurements / to or from HTTP header format
@@ -1028,8 +1002,21 @@ mod tests {
         dcap.mrtd = [0xaa; 48];
         assert!(matches!(
             policy.check_measurement(&unknown_firmware, Some(&platform_metadata)),
-            Err(AttestationError::MeasurementsNotAccepted)
+            Err(AttestationError::UntrustedFirmware(mrtd)) if mrtd == [0xaa; 48]
         ));
+
+        let mut missing_acpi = platform_metadata.clone();
+        missing_acpi.acpi = None;
+        assert!(matches!(
+            policy.check_measurement(&measurements, Some(&missing_acpi)),
+            Err(AttestationError::RegisterReconstruction(_))
+        ));
+
+        let mut alternatives = policy.clone();
+        alternatives
+            .accepted_measurements
+            .push(MeasurementRecord::allow_any_measurement(AttestationType::DcapTdx));
+        alternatives.check_measurement(&unknown_firmware, Some(&platform_metadata)).unwrap();
 
         let mut wrong_measurements = measurements.clone();
         let MultiMeasurements::Dcap(dcap) = &mut wrong_measurements else {

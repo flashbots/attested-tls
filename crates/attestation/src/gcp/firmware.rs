@@ -9,14 +9,20 @@ use thiserror::Error;
 
 /// Maps MRTD values to GCP firmware to avoid re-fetching on subsequent
 /// verification
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct GcpFirmwareCache {
+    #[cfg(test)]
+    fetch: fn([u8; 48]) -> Result<DcapFirmware, GcpFirmwareCacheError>,
     cache: Arc<RwLock<HashMap<[u8; 48], DcapFirmware>>>,
 }
 
 impl GcpFirmwareCache {
     pub(crate) fn new() -> Self {
-        Self { cache: Default::default() }
+        Self {
+            #[cfg(test)]
+            fetch: fetch_firmware,
+            cache: Default::default(),
+        }
     }
 
     /// Retrieve firmware from cache or fetch if not present
@@ -30,6 +36,8 @@ impl GcpFirmwareCache {
             return Ok(firmware);
         }
 
+        #[cfg(test)]
+        let fetch_firmware = self.fetch;
         let firmware = fetch_firmware(mrtd)?;
         self.cache
             .write()
@@ -49,8 +57,7 @@ pub(crate) fn fetch_firmware(mrtd: [u8; 48]) -> Result<DcapFirmware, GcpFirmware
             tokio::task::block_in_place(|| {
                 handle.block_on(async move {
                     tokio::task::spawn_blocking(move || DcapFirmware::from_google(mrtd, None))
-                        .await
-                        .map_err(|err| GcpFirmwareCacheError::Join(err.to_string()))?
+                        .await?
                         .map_err(GcpFirmwareCacheError::from)
                 })
             })
@@ -60,28 +67,37 @@ pub(crate) fn fetch_firmware(mrtd: [u8; 48]) -> Result<DcapFirmware, GcpFirmware
 }
 
 #[derive(Debug, Error)]
-pub(crate) enum GcpFirmwareCacheError {
+pub enum GcpFirmwareCacheError {
     #[error("Cache lock poisoned")]
     CacheLock,
     #[error("Firmware fetch: {0}")]
     Firmware(#[from] attest_measure::dcap::GoogleError),
     #[error("Firmware fetch task join: {0}")]
-    Join(String),
+    Join(#[from] tokio::task::JoinError),
 }
 
 #[cfg(test)]
 mod tests {
-    use attest_measure::dcap::DcapFirmware;
+    use std::error::Error;
+
+    use attest_measure::dcap::{DcapFirmware, GoogleError};
     use attest_types::{AcpiHashes, DcapImageHashes};
     use dcap_qvl::{quote::Quote, verify::QuoteVerifier};
 
     use super::GcpFirmwareCache;
     use crate::{
+        AttestationError,
         EndorsementSnapshot,
+        GcpFirmwareCacheError,
         PlatformMetadata,
         VerifiedAttestation,
         dcap::{get_quote_input_data, verify_quote_archived},
-        measurements::{ExpectedMeasurements, MeasurementPolicy, MeasurementRecord},
+        measurements::{
+            ExpectedMeasurements,
+            MeasurementPolicy,
+            MeasurementRecord,
+            mock_dcap_measurements,
+        },
     };
 
     /// Timestamp used with test fixture
@@ -141,6 +157,42 @@ mod tests {
         }
     }
 
+    fn portable_policy() -> MeasurementPolicy {
+        MeasurementPolicy {
+            accepted_measurements: vec![MeasurementRecord {
+                measurement_id: "gcp-tdx-portable-image-hashes".to_string(),
+                // The generic DCAP policy type accepts GCP DCAP evidence.
+                attestation_type: crate::AttestationType::DcapTdx,
+                measurements: ExpectedMeasurements::Image(gcp_portable_image_hashes()),
+            }],
+        }
+    }
+
+    #[test]
+    fn portable_policy_reports_google_firmware_failure() {
+        let cache = GcpFirmwareCache {
+            fetch: |_| Err(GoogleError::CertExpired.into()),
+            ..GcpFirmwareCache::new()
+        };
+        let err = portable_policy()
+            .check_measurement_with_gcp_cache(
+                &mock_dcap_measurements(),
+                Some(&gcp_portable_platform_metadata()),
+                Some(&cache),
+            )
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            AttestationError::GcpFirmware(GcpFirmwareCacheError::Firmware(
+                GoogleError::CertExpired
+            ))
+        ));
+        assert!(err.to_string().contains("GCP firmware"));
+        assert!(err.to_string().contains("endorsement certificate expired"));
+        assert!(err.source().unwrap().source().unwrap().is::<GoogleError>());
+    }
+
     #[test]
     fn test_gcp_tdx_portable_policy_with_stored_collateral() {
         let attestation_bytes: &'static [u8] =
@@ -167,14 +219,7 @@ mod tests {
         )
         .unwrap();
 
-        let measurement_policy = MeasurementPolicy {
-            accepted_measurements: vec![MeasurementRecord {
-                measurement_id: "gcp-tdx-portable-image-hashes".to_string(),
-                // The generic DCAP policy type accepts GCP DCAP evidence.
-                attestation_type: crate::AttestationType::DcapTdx,
-                measurements: ExpectedMeasurements::Image(gcp_portable_image_hashes()),
-            }],
-        };
+        let measurement_policy = portable_policy();
         let gcp_firmware_cache = create_cache_with_firmware(firmware);
 
         let matched_measurements = measurement_policy
