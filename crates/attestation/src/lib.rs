@@ -18,6 +18,7 @@ pub use attest_types::{AttestationEvidence, PlatformMetadata};
 /// Re-exported so callers can archive [EndorsementSnapshot::dcap] without
 /// depending on `dcap-qvl` directly
 pub use dcap_qvl::QuoteCollateralV3;
+pub use gcp::{GcpFirmwareCacheError, GcpProvenanceError};
 use measurements::{ExpectedMeasurements, MultiMeasurements};
 /// Re-exported to allow encoding and decoding AttestationEvidence to or
 /// from bytes
@@ -30,7 +31,7 @@ use tokio::time::sleep;
 
 use crate::{
     dcap::DcapVerificationError,
-    gcp::{GcpFirmwareCache, GcpProvenanceChecker, GcpProvenanceError},
+    gcp::{GcpFirmwareCache, GcpProvenanceChecker},
     measurements::{MeasurementFormatError, MeasurementPolicy},
 };
 
@@ -1011,7 +1012,13 @@ pub enum AttestationError {
     QuoteGeneration(#[from] tdx_attest::TdxAttestError),
     #[error("DCAP verification: {0}")]
     DcapVerification(#[from] DcapVerificationError),
-    #[error("GCP provenance: {0}")]
+    #[error("Failed to retrieve or verify GCP firmware: {0}")]
+    GcpFirmware(#[from] GcpFirmwareCacheError),
+    #[error("Untrusted self-hosted firmware for MRTD {}", hex::encode(.0))]
+    UntrustedFirmware([u8; 48]),
+    #[error("Failed to reconstruct expected DCAP registers: {0}")]
+    RegisterReconstruction(#[from] attest_measure::dcap::ReconstructError),
+    #[error("GCP PPID provenance check failed: {0}")]
     GcpProvenance(#[from] GcpProvenanceError),
     #[error("Attestation type not supported")]
     AttestationTypeNotSupported,
@@ -1395,6 +1402,52 @@ mod tests {
                 "standard-thread policy refresh did not remove the revoked measurement"
             );
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_policy_retries_after_untrusted_firmware() {
+        let hash = "00".repeat(48);
+        let policy = serde_json::json!([{
+            "attestation_type": "dcap-tdx",
+            "dcap_image_hashes": {
+                "uki_authenticode": hash,
+                "kernel_authenticode": hash,
+                "cmdline_hash": hash,
+                "initrd_hash": hash,
+                "gpt_disk_guid_hash": hash,
+                "pe_sections": hash,
+            }
+        }]);
+        let initial = MeasurementPolicy::from_json_bytes(policy.to_string().into_bytes()).unwrap();
+        let input = [7; 64];
+        let evidence = AttestationEvidence {
+            quote: dcap::create_dcap_attestation(input).unwrap(),
+            platform: mock_platform_metadata(AttestationType::DcapTdx).unwrap(),
+        };
+        assert!(matches!(
+            initial.check_measurement(
+                &measurements::mock_dcap_measurements(),
+                Some(&evidence.platform)
+            ),
+            Err(AttestationError::UntrustedFirmware(_))
+        ));
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), br#"[{"attestation_type":"dcap-tdx"}]"#).unwrap();
+        let verifier = || {
+            AttestationVerifier::builder(initial.clone())
+                .with_dynamic_measurements_file_or_url(file.path().to_string_lossy().into_owned())
+                .build()
+        };
+        let message = AttestationExchangeMessage::from(evidence);
+        let sync = verifier().verify_attestation_sync(message.clone(), input).unwrap();
+        let asynchronous = verifier().verify_attestation(message, input).await.unwrap();
+        for verified in [sync, asynchronous] {
+            assert!(matches!(
+                verified.unwrap().expected_measurements,
+                Some(ExpectedMeasurements::Dcap(_))
+            ));
         }
     }
 

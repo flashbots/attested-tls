@@ -191,7 +191,7 @@ fn fetch_provenance_document(url: &str) -> Result<String, GcpProvenanceError> {
             return Err(GcpProvenanceError::RegistryFetch(format!("HTTP status {status}")));
         }
         Err(err) => {
-            tracing::warn!(url, error = %err, "GCP provenance registry unavailable");
+            tracing::warn!(error = %err, "GCP provenance registry unavailable");
             return Err(GcpProvenanceError::RegistryUnavailable(err.to_string()));
         }
     };
@@ -473,6 +473,10 @@ mod tests {
 
         request_handle.join().unwrap();
         assert!(matches!(err, GcpProvenanceError::RegistryFetch(_)));
+        let message = crate::AttestationError::from(err).to_string();
+        assert!(message.contains("GCP PPID provenance check failed"));
+        assert!(!message.contains(MOCK_PPID_HEX));
+        assert!(message.contains("404"));
     }
 
     #[test]
