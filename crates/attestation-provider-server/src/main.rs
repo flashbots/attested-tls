@@ -46,7 +46,8 @@ struct Cli {
 enum CliCommand {
     Server {
         /// Type of attestation to present (will attempt to detect if
-        /// not given)
+        /// not given). Pass `gcp-tdx` explicitly if detection cannot
+        /// identify a GCP instance, e.g. when the metadata API is blocked
         #[arg(long)]
         server_attestation_type: Option<String>,
     },
