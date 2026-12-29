@@ -101,6 +101,15 @@ These are the attestation type names used in the measurements file.
 - `dcap-tdx` - DCAP TDX (platform not specified)
 
 Local detection checks TDX interfaces and uses Google Cloud metadata to identify GCP.
+If the metadata API is unreachable, for example when a firewall blocks outbound
+connections, detection falls back to the local DMI/SMBIOS strings that Google
+Compute Engine instances expose (`Google Compute Engine` in one of
+`/sys/class/dmi/id/{product_name,sys_vendor,board_vendor,bios_vendor,product_version}`).
+If neither source identifies GCP, `dcap-tdx` is selected instead. When you know
+you are deploying to GCP, specify the attestation type explicitly rather than
+relying on detection (for example `--server-attestation-type gcp-tdx` for the
+attestation provider server, or
+`AttestationGenerator::new_with_detection(Some("gcp-tdx".to_string()), ...)`).
 Without TDX interfaces, no attestation is selected.
 
 In the case of attestation types `dcap-tdx` and `gcp-tdx`, a

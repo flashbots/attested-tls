@@ -9,6 +9,7 @@ mod trusted_firmware;
 use std::sync::OnceLock;
 use std::{
     fmt::{self, Display, Formatter},
+    path::Path,
     sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -46,6 +47,19 @@ pub(crate) fn install_test_crypto_provider() {
 
 /// Used in attestation type detection to check if we are on GCP
 const GCP_METADATA_API: &str = "http://metadata.google.internal";
+
+/// DMI fields identifying a Google Compute Engine instance. Checked as a
+/// fallback when the metadata API is unreachable, for example when a
+/// firewall blocks outbound connections. Matches the fields inspected by
+/// `attest_measure::platform::detect`.
+const GCP_DMI_FIELDS: &[&str] =
+    &["product_name", "sys_vendor", "board_vendor", "bios_vendor", "product_version"];
+
+/// Prefix Google Compute Engine sets in the DMI fields above
+const GCP_DMI_IDENTIFIER: &str = "Google Compute Engine";
+
+/// Linux sysfs directory exposing DMI/SMBIOS strings
+const DMI_ID_PATH: &str = "/sys/class/dmi/id";
 
 /// Connection timeout for external HTTP services. Request deadlines are
 /// configured separately for each operation.
@@ -159,6 +173,14 @@ impl AttestationType {
     }
 
     /// Detect the platform using local interfaces and cloud metadata.
+    ///
+    /// GCP is identified from the Google Cloud metadata API, falling back
+    /// to the local DMI/SMBIOS strings (`Google Compute Engine`) when that
+    /// API is unreachable, for example when a firewall blocks outbound
+    /// traffic. If the platform still cannot be identified, pass the
+    /// attestation type explicitly to
+    /// [`AttestationGenerator::new_with_detection`] (type string `gcp-tdx`)
+    /// instead of relying on detection.
     pub fn detect() -> Result<Self, AttestationError> {
         // Check local TDX interfaces without depending on quote generation
         // or the readiness of QGS/PCCS.
@@ -229,6 +251,10 @@ impl AttestationGenerator {
 
     /// Create an [AttestationGenerator] detecting the attestation type if
     /// it is not given
+    ///
+    /// An explicit type, for example `Some("gcp-tdx".to_string())`, skips
+    /// detection. Use it when detection cannot identify the platform, such
+    /// as on a GCP instance whose metadata API is blocked by a firewall.
     pub fn new_with_detection(
         attestation_type_string: Option<String>,
         attestation_provider_socket: Option<std::path::PathBuf>,
@@ -965,9 +991,24 @@ fn log_attestation(attestation: &AttestationExchangeMessage) {
     }
 }
 
-/// Test whether it looks like we are running on GCP by hitting the metadata
-/// API
+/// Test whether it looks like we are running on GCP.
+///
+/// The Google metadata API is tried first. When it is unreachable (for
+/// example when a firewall blocks outbound connections) or does not confirm
+/// GCP, fall back to the local DMI/SMBIOS strings Google Compute Engine
+/// sets. Missing, unreadable or non-UTF-8 DMI files count as "not GCP"
+/// rather than as errors, so detection also works on platforms without
+/// sysfs.
 fn running_on_gcp() -> Result<bool, AttestationError> {
+    if gcp_metadata_api_confirms_gcp() {
+        return Ok(true);
+    }
+    Ok(dmi_identifies_gcp(Path::new(DMI_ID_PATH)))
+}
+
+/// Hit the GCP metadata API and check the response that only GCP instances
+/// return
+fn gcp_metadata_api_confirms_gcp() -> bool {
     let timeout = Duration::from_millis(200);
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .proxy(None)
@@ -978,11 +1019,20 @@ fn running_on_gcp() -> Result<bool, AttestationError> {
     let resp = agent.get(GCP_METADATA_API).call();
 
     if let Ok(r) = resp {
-        return Ok(r.status() == 200 &&
-            r.headers().get("Metadata-Flavor").map(|v| v == "Google").unwrap_or(false));
+        return r.status() == 200 &&
+            r.headers().get("Metadata-Flavor").map(|v| v == "Google").unwrap_or(false);
     }
 
-    Ok(false)
+    false
+}
+
+/// Test whether DMI/SMBIOS strings under `dmi_path` identify a Google
+/// Compute Engine instance. Missing or unreadable fields are skipped.
+fn dmi_identifies_gcp(dmi_path: &Path) -> bool {
+    GCP_DMI_FIELDS.iter().any(|field| {
+        std::fs::read_to_string(dmi_path.join(field))
+            .is_ok_and(|value| value.trim().starts_with(GCP_DMI_IDENTIFIER))
+    })
 }
 
 #[cfg(any(test, feature = "mock"))]
@@ -1071,6 +1121,56 @@ mod tests {
     #[test]
     fn running_on_gcp_check_does_not_panic() {
         let _ = running_on_gcp();
+    }
+
+    #[test]
+    fn dmi_identifies_gcp_from_any_google_compute_engine_field() {
+        for field in GCP_DMI_FIELDS {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(field), "  Google Compute Engine\n").unwrap();
+            assert!(dmi_identifies_gcp(dir.path()), "{field}");
+        }
+    }
+
+    #[test]
+    fn dmi_does_not_identify_other_platforms() {
+        let dir = tempfile::tempdir().unwrap();
+        for (field, value) in [
+            ("product_name", "HVM domU\n"),
+            ("sys_vendor", "Amazon EC2\n"),
+            ("board_vendor", "Microsoft Corporation\n"),
+            ("bios_vendor", "Google\n"),
+            ("product_version", "Not Google Compute Engine\n"),
+        ] {
+            std::fs::write(dir.path().join(field), value).unwrap();
+        }
+        assert!(!dmi_identifies_gcp(dir.path()));
+    }
+
+    #[test]
+    fn dmi_missing_or_unreadable_files_are_not_gcp() {
+        let dir = tempfile::tempdir().unwrap();
+        // Not GCP: no DMI directory at all (e.g. non-Linux).
+        assert!(!dmi_identifies_gcp(&dir.path().join("does-not-exist")));
+        assert!(!dmi_identifies_gcp(dir.path()));
+
+        // Not GCP: fields that cannot be read as files, such as a path
+        // without read permission or a field that is not valid UTF-8.
+        let unreadable = tempfile::tempdir().unwrap();
+        std::fs::create_dir(unreadable.path().join("product_name")).unwrap();
+        assert!(!dmi_identifies_gcp(unreadable.path()));
+
+        let non_utf8 = tempfile::tempdir().unwrap();
+        std::fs::write(non_utf8.path().join("product_name"), [0xff, 0xfe]).unwrap();
+        assert!(!dmi_identifies_gcp(non_utf8.path()));
+    }
+
+    #[test]
+    fn dmi_skips_unreadable_fields_when_another_identifies_gcp() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("product_name")).unwrap();
+        std::fs::write(dir.path().join("sys_vendor"), "Google Compute Engine\n").unwrap();
+        assert!(dmi_identifies_gcp(dir.path()));
     }
 
     #[test]
