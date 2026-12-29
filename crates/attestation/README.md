@@ -144,8 +144,11 @@ These objects have the following fields:
   than raw register values. The verifier reconstructs the expected RTMRs at
   check time from these hashes and platform-fetched firmware. See
   [Portable measurement policies](#portable-measurement-policies) below.
+- `allow_any_measurements` - optional boolean. Set to `true` to explicitly
+  accept any measurements for this attestation type.
 
 A record may set either `measurements` or `dcap_image_hashes`, not both.
+`allow_any_measurements: true` cannot be combined with either of them.
 
 Each measurement register entry supports two mutually exclusive fields:
 
@@ -229,12 +232,38 @@ compatibility:
 
 </details>
 
-The only mandatory field is `attestation_type`. If an attestation type is
-specified with neither `measurements` nor `dcap_image_hashes`, *any*
-measurements will be accepted for this attestation type. The measurements can
-still be checked up-stream by the source client or target service using header
-injection for example. But it is then up to external programs to reject
-unacceptable measurements.
+`attestation_type` is mandatory, and each record must explicitly choose one
+of the following:
+
+- Measurement constraints: `measurements` or `dcap_image_hashes`.
+- The opt-in `"allow_any_measurements": true`, to accept *any* measurements
+  for this attestation type.
+
+A record that sets neither is rejected, as is a record that sets both. An
+empty `measurements` object is also rejected, since it contains no
+measurement values. This prevents a misspelled field name (for example
+`measurments`) from silently turning a constrained record into an "accept
+any" policy. Unknown fields are still ignored for forward compatibility.
+
+When `allow_any_measurements` is `true`, the measurements can still be checked
+up-stream by the source client or target service using header injection for
+example. But it is then up to external programs to reject unacceptable
+measurements:
+
+```JSON
+[
+  {
+    "measurement_id": "any-dcap-tdx",
+    "attestation_type": "dcap-tdx",
+    "allow_any_measurements": true
+  }
+]
+```
+
+> **Breaking change:** policies that previously omitted `measurements` and
+> `dcap_image_hashes` to accept any measurements must add
+> `"allow_any_measurements": true` to those records. This includes records
+> with `"attestation_type": "none"`.
 
 ### Measurement field names
 
