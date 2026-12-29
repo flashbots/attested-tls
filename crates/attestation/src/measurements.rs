@@ -508,6 +508,11 @@ impl MeasurementPolicy {
             /// Image-component hashes for "portable" verification.
             /// Mutually exclusive with `measurements`.
             dcap_image_hashes: Option<DcapImageHashes>,
+            /// Explicit opt-in to accept any measurements for this
+            /// attestation type. Mutually exclusive with `measurements` and
+            /// `dcap_image_hashes`.
+            #[serde(default)]
+            allow_any_measurements: bool,
         }
 
         /// Measurement entry for a single register in the measurements JSON
@@ -597,30 +602,50 @@ impl MeasurementPolicy {
             let attestation_type: AttestationType =
                 serde_json::from_value(serde_json::Value::String(record.attestation_type.clone()))?;
 
+            let has_measurement_constraints =
+                record.measurements.is_some() || record.dcap_image_hashes.is_some();
+
+            if record.allow_any_measurements {
+                if has_measurement_constraints {
+                    return Err(MeasurementFormatError::BothAllowAnyAndMeasurements(
+                        record.attestation_type,
+                    ));
+                }
+                measurement_policy.push(MeasurementRecord::allow_any_measurement(attestation_type));
+                continue;
+            }
+
             let expected_measurements = match (record.measurements, record.dcap_image_hashes) {
                 (Some(_), Some(_)) => {
                     return Err(MeasurementFormatError::BothMeasurementsAndDcapImageHashes);
                 }
-                (Some(measurements), None) => match attestation_type {
-                    AttestationType::None => ExpectedMeasurements::NoAttestation,
-
-                    AttestationType::DcapTdx | AttestationType::GcpTdx => {
-                        ExpectedMeasurements::Dcap(
-                            measurements
-                                .iter()
-                                .map(|(index_str, entry)| {
-                                    Ok((
-                                        DcapMeasurementRegister::from_policy_key(index_str)?,
-                                        parse_measurement_entry(entry, index_str)?,
-                                    ))
-                                })
-                                .collect::<Result<
-                                    HashMap<DcapMeasurementRegister, Vec<[u8; 48]>>,
-                                    MeasurementFormatError,
-                                >>()?,
-                        )
+                (Some(measurements), None) => {
+                    if measurements.is_empty() {
+                        return Err(MeasurementFormatError::NoMeasurementsOrAllowAny(
+                            record.attestation_type,
+                        ));
                     }
-                },
+                    match attestation_type {
+                        AttestationType::None => ExpectedMeasurements::NoAttestation,
+
+                        AttestationType::DcapTdx | AttestationType::GcpTdx => {
+                            ExpectedMeasurements::Dcap(
+                                measurements
+                                    .iter()
+                                    .map(|(index_str, entry)| {
+                                        Ok((
+                                            DcapMeasurementRegister::from_policy_key(index_str)?,
+                                            parse_measurement_entry(entry, index_str)?,
+                                        ))
+                                    })
+                                    .collect::<Result<
+                                        HashMap<DcapMeasurementRegister, Vec<[u8; 48]>>,
+                                        MeasurementFormatError,
+                                    >>()?,
+                            )
+                        }
+                    }
+                }
                 (None, Some(image_hashes)) => match attestation_type {
                     AttestationType::DcapTdx | AttestationType::GcpTdx => {
                         ExpectedMeasurements::Image(image_hashes)
@@ -634,9 +659,9 @@ impl MeasurementPolicy {
                     }
                 },
                 (None, None) => {
-                    measurement_policy
-                        .push(MeasurementRecord::allow_any_measurement(attestation_type));
-                    continue;
+                    return Err(MeasurementFormatError::NoMeasurementsOrAllowAny(
+                        record.attestation_type,
+                    ));
                 }
             };
 
@@ -789,6 +814,14 @@ pub enum MeasurementFormatError {
     EmptyExpectedAny(String),
     #[error("Measurement record has both 'measurements' and 'dcap_image_hashes' — set only one")]
     BothMeasurementsAndDcapImageHashes,
+    #[error(
+        "Measurement record for attestation type '{0}' has neither 'measurements' nor 'dcap_image_hashes' — set measurement constraints or 'allow_any_measurements': true"
+    )]
+    NoMeasurementsOrAllowAny(String),
+    #[error(
+        "Measurement record for attestation type '{0}' sets 'allow_any_measurements' together with measurement constraints — set only one"
+    )]
+    BothAllowAnyAndMeasurements(String),
     #[error("Attestation type '{0}' does not support 'dcap_image_hashes'")]
     DcapImageHashesUnsupportedAttestationType(String),
     #[error(
@@ -1169,9 +1202,10 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_single_legacy_record_object() {
+    fn test_parse_single_record_object() {
         let json = r#"{
-            "attestation_type": "dcap-tdx"
+            "attestation_type": "dcap-tdx",
+            "allow_any_measurements": true
         }"#;
 
         let policy = MeasurementPolicy::from_json_bytes(json.as_bytes().to_vec()).unwrap();
@@ -1183,10 +1217,11 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_legacy_record_with_kind_metadata() {
+    fn test_parse_record_with_kind_metadata() {
         let json = r#"{
             "kind": "application-policy",
-            "attestation_type": "dcap-tdx"
+            "attestation_type": "dcap-tdx",
+            "allow_any_measurements": true
         }"#;
 
         let policy = MeasurementPolicy::from_json_bytes(json.as_bytes().to_vec()).unwrap();
@@ -1194,6 +1229,149 @@ mod tests {
         assert!(matches!(
             policy.accepted_measurements[0].measurements,
             ExpectedMeasurements::Dcap(_)
+        ));
+    }
+
+    #[test]
+    fn test_parse_allow_any_measurements_opt_in() {
+        let json = r#"[{
+            "measurement_id": "any-dcap",
+            "attestation_type": "dcap-tdx",
+            "allow_any_measurements": true
+        }]"#;
+
+        let policy = MeasurementPolicy::from_json_bytes(json.as_bytes().to_vec()).unwrap();
+        assert_eq!(policy.accepted_measurements.len(), 1);
+        assert!(matches!(
+            &policy.accepted_measurements[0].measurements,
+            ExpectedMeasurements::Dcap(registers) if registers.is_empty()
+        ));
+        policy.check_measurement(&mock_dcap_measurements(), None).unwrap();
+    }
+
+    #[test]
+    fn test_parse_rejects_record_without_measurements_or_allow_any() {
+        let json = r#"[{
+            "measurement_id": "missing-constraints",
+            "attestation_type": "dcap-tdx"
+        }]"#;
+
+        let result = MeasurementPolicy::from_json_bytes(json.as_bytes().to_vec());
+        assert!(matches!(
+            result,
+            Err(MeasurementFormatError::NoMeasurementsOrAllowAny(ref attestation_type))
+                if attestation_type == "dcap-tdx"
+        ));
+    }
+
+    #[test]
+    fn test_parse_rejects_typos_instead_of_allowing_any() {
+        let typo_cases = [
+            r#"[{
+                "measurement_id": "typo-measurements",
+                "attestation_type": "dcap-tdx",
+                "measurments": {
+                    "mrtd": {
+                        "expected_any": ["000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"]
+                    }
+                }
+            }]"#,
+            r#"[{
+                "measurement_id": "typo-opt-in",
+                "attestation_type": "dcap-tdx",
+                "allow_any_measurement": true
+            }]"#,
+        ];
+
+        for json in typo_cases {
+            let result = MeasurementPolicy::from_json_bytes(json.as_bytes().to_vec());
+            assert!(matches!(result, Err(MeasurementFormatError::NoMeasurementsOrAllowAny(_))));
+        }
+    }
+
+    #[test]
+    fn test_parse_rejects_allow_any_together_with_measurements() {
+        let json = r#"[{
+            "attestation_type": "dcap-tdx",
+            "allow_any_measurements": true,
+            "measurements": {
+                "mrtd": {
+                    "expected_any": ["000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"]
+                }
+            }
+        }]"#;
+
+        let result = MeasurementPolicy::from_json_bytes(json.as_bytes().to_vec());
+        assert!(matches!(result, Err(MeasurementFormatError::BothAllowAnyAndMeasurements(_))));
+    }
+
+    #[test]
+    fn test_parse_rejects_allow_any_together_with_dcap_image_hashes() {
+        let json = r#"[{
+            "attestation_type": "dcap-tdx",
+            "allow_any_measurements": true,
+            "dcap_image_hashes": {
+                "uki_authenticode": "fcaceb6d87694746ba2d93a87ef4209f2a7629b7f400097b93241e80b9ec3e1e80f9a4cd8028e6a83f297ea5de8d9abc",
+                "kernel_authenticode": "b6c5133268aa8b440509f3d53ee855a5cd3aeb6441eb109a9f27f14c43bce3e2383856df4af876501ceeb4c9a3b15f0c",
+                "cmdline_hash": "e03b89abf354a38976537b7a9138fd312e4cbf73b61eebc44086491701b1d167b9f6cb97a922325866c93e0834723d87",
+                "initrd_hash": "a5b3d4742045e7d08aa19953c35098e784826b01a84f60568fa69f1a848dafd96ec98b8df616d6142779c9b97318166b",
+                "gpt_disk_guid_hash": "180bac1af9c35cc15e909623c005289539b4da2840d9c9b658fd4968ea4f03e0159402d03da1afc9035e0db30804e282"
+            }
+        }]"#;
+
+        let result = MeasurementPolicy::from_json_bytes(json.as_bytes().to_vec());
+        assert!(matches!(result, Err(MeasurementFormatError::BothAllowAnyAndMeasurements(_))));
+    }
+
+    #[test]
+    fn test_parse_rejects_empty_measurements_map() {
+        for attestation_type in ["dcap-tdx", "gcp-tdx", "none"] {
+            let json =
+                format!(r#"[{{"attestation_type":"{attestation_type}","measurements":{{}}}}]"#);
+            let result = MeasurementPolicy::from_json_bytes(json.into_bytes());
+            assert!(matches!(result, Err(MeasurementFormatError::NoMeasurementsOrAllowAny(_))));
+        }
+    }
+
+    #[test]
+    fn test_parse_rejects_allow_any_false_without_measurements() {
+        let json = r#"[{
+            "attestation_type": "dcap-tdx",
+            "allow_any_measurements": false
+        }]"#;
+
+        let result = MeasurementPolicy::from_json_bytes(json.as_bytes().to_vec());
+        assert!(matches!(result, Err(MeasurementFormatError::NoMeasurementsOrAllowAny(_))));
+    }
+
+    #[test]
+    fn test_parse_allows_unknown_fields_alongside_allow_any() {
+        let json = r#"[{
+            "attestation_type": "dcap-tdx",
+            "allow_any_measurements": true,
+            "future_field": { "anything": 1 }
+        }]"#;
+
+        let policy = MeasurementPolicy::from_json_bytes(json.as_bytes().to_vec()).unwrap();
+        assert_eq!(policy.accepted_measurements.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_none_attestation_type_requires_allow_any() {
+        let opt_in = r#"[{
+            "attestation_type": "none",
+            "allow_any_measurements": true
+        }]"#;
+        let policy = MeasurementPolicy::from_json_bytes(opt_in.as_bytes().to_vec()).unwrap();
+        assert!(matches!(
+            policy.accepted_measurements[0].measurements,
+            ExpectedMeasurements::NoAttestation
+        ));
+
+        let missing = r#"[{"attestation_type": "none"}]"#;
+        assert!(matches!(
+            MeasurementPolicy::from_json_bytes(missing.as_bytes().to_vec()),
+            Err(MeasurementFormatError::NoMeasurementsOrAllowAny(_))
         ));
     }
 
@@ -1478,7 +1656,7 @@ mod tests {
             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut request = [0u8; 4096];
             assert!(stream.read(&mut request).unwrap() > 0);
-            let body = r#"[{"attestation_type":"none"}]"#;
+            let body = r#"[{"attestation_type":"none","allow_any_measurements":true}]"#;
             write!(
                 stream,
                 "HTTP/1.1 {status} Test\r\nLocation: {location}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1629,7 +1807,7 @@ mod removal_tests {
     fn unsupported_policy_records_and_headers_are_rejected() {
         for json in [
             r#"{"attestation_type":"azure-tdx"}"#,
-            r#"[{"attestation_type":"dcap-tdx"},{"attestation_type":"azure-tdx"}]"#,
+            r#"[{"attestation_type":"dcap-tdx","allow_any_measurements":true},{"attestation_type":"azure-tdx"}]"#,
             r#"{"kind":"azure","pcr4":"invalid"}"#,
         ] {
             assert!(MeasurementPolicy::from_json_bytes(json.as_bytes().to_vec()).is_err());

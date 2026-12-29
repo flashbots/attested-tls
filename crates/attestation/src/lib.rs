@@ -1298,7 +1298,12 @@ mod tests {
     async fn dynamic_measurement_policy_refetches_on_mismatch() {
         let temp_dir = tempfile::tempdir().unwrap();
         let policy_path = temp_dir.path().join("measurements.json");
-        tokio::fs::write(&policy_path, br#"[{"attestation_type":"none"}]"#).await.unwrap();
+        tokio::fs::write(
+            &policy_path,
+            br#"[{"attestation_type":"none","allow_any_measurements":true}]"#,
+        )
+        .await
+        .unwrap();
 
         let initial_policy = MeasurementPolicy::from_file(policy_path.clone()).await.unwrap();
         let verifier = AttestationVerifier::builder(initial_policy)
@@ -1316,7 +1321,12 @@ mod tests {
 
         assert!(verifier.measurement_policy().check_measurement(&measurements, None).is_err());
 
-        tokio::fs::write(&policy_path, br#"[{"attestation_type":"dcap-tdx"}]"#).await.unwrap();
+        tokio::fs::write(
+            &policy_path,
+            br#"[{"attestation_type":"dcap-tdx","allow_any_measurements":true}]"#,
+        )
+        .await
+        .unwrap();
 
         let verified = verifier
             .verify_attestation(attestation.into(), input_data)
@@ -1333,7 +1343,12 @@ mod tests {
     async fn dynamic_measurement_policy_refreshes_periodically() {
         let temp_dir = tempfile::tempdir().unwrap();
         let policy_path = temp_dir.path().join("measurements.json");
-        tokio::fs::write(&policy_path, br#"[{"attestation_type":"dcap-tdx"}]"#).await.unwrap();
+        tokio::fs::write(
+            &policy_path,
+            br#"[{"attestation_type":"dcap-tdx","allow_any_measurements":true}]"#,
+        )
+        .await
+        .unwrap();
 
         let policy_source = policy_path.to_string_lossy().into_owned();
         let initial_policy = MeasurementPolicy::from_file(policy_path.clone()).await.unwrap();
@@ -1350,7 +1365,12 @@ mod tests {
             policy_source,
             Duration::from_millis(10),
         );
-        tokio::fs::write(&policy_path, br#"[{"attestation_type":"none"}]"#).await.unwrap();
+        tokio::fs::write(
+            &policy_path,
+            br#"[{"attestation_type":"none","allow_any_measurements":true}]"#,
+        )
+        .await
+        .unwrap();
 
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
@@ -1368,7 +1388,11 @@ mod tests {
     fn dynamic_measurement_policy_refreshes_periodically_without_tokio() {
         let temp_dir = tempfile::tempdir().unwrap();
         let policy_path = temp_dir.path().join("measurements.json");
-        std::fs::write(&policy_path, br#"[{"attestation_type":"dcap-tdx"}]"#).unwrap();
+        std::fs::write(
+            &policy_path,
+            br#"[{"attestation_type":"dcap-tdx","allow_any_measurements":true}]"#,
+        )
+        .unwrap();
 
         let policy_source = policy_path.to_string_lossy().into_owned();
         let initial_policy =
@@ -1386,7 +1410,11 @@ mod tests {
             policy_source,
             Duration::from_millis(10),
         );
-        std::fs::write(&policy_path, br#"[{"attestation_type":"none"}]"#).unwrap();
+        std::fs::write(
+            &policy_path,
+            br#"[{"attestation_type":"none","allow_any_measurements":true}]"#,
+        )
+        .unwrap();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         while verifier.measurement_policy().check_measurement(&measurements, None).is_ok() {
@@ -1402,7 +1430,11 @@ mod tests {
     async fn sync_verification_refetches_dynamic_measurement_policy_on_mismatch() {
         let temp_dir = tempfile::tempdir().unwrap();
         let policy_path = temp_dir.path().join("measurements.json");
-        std::fs::write(&policy_path, br#"[{"attestation_type":"none"}]"#).unwrap();
+        std::fs::write(
+            &policy_path,
+            br#"[{"attestation_type":"none","allow_any_measurements":true}]"#,
+        )
+        .unwrap();
 
         let policy_source = policy_path.to_string_lossy().into_owned();
         let initial_policy =
@@ -1424,7 +1456,11 @@ mod tests {
             platform: mock_platform_metadata(AttestationType::DcapTdx).unwrap(),
         };
 
-        std::fs::write(&policy_path, br#"[{"attestation_type":"dcap-tdx"}]"#).unwrap();
+        std::fs::write(
+            &policy_path,
+            br#"[{"attestation_type":"dcap-tdx","allow_any_measurements":true}]"#,
+        )
+        .unwrap();
 
         let verified = verifier
             .verify_attestation_sync(attestation.into(), input_data)

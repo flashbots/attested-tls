@@ -1,5 +1,6 @@
 [
     {
-        "attestation_type": "dcap-tdx"
+        "attestation_type": "dcap-tdx",
+        "allow_any_measurements": true
     }
 ]
