@@ -11,7 +11,12 @@ use std::{
 };
 
 use attest_measure::dcap::expected_dcap_registers;
-use attest_types::{AttestationType as ImageAttestationType, DcapImageHashes, PlatformMetadata};
+use attest_types::{
+    AttestationType as ImageAttestationType,
+    DcapImageHashes,
+    PlatformMetadata,
+    SnpImageHashes,
+};
 use dcap_qvl::quote::Report;
 use http::{HeaderValue, header::InvalidHeaderValue, uri::InvalidUri};
 use serde::{Deserialize, Serialize};
@@ -24,14 +29,22 @@ use crate::{
     HTTP_CONNECT_TIMEOUT,
     dcap::DcapVerificationError,
     gcp::{GcpFirmwareCache, fetch_firmware},
+    snp::compare_portable_snp_measurement,
     trusted_firmware::firmware_for_mrtd,
 };
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 enum MeasurementOutput {
-    Portable { dcap: Box<DcapImageHashes> },
+    Portable {
+        dcap: Box<DcapImageHashes>,
+        /// Absent in files written before SEV-SNP support
+        snp: Option<SnpImageHashes>,
+    },
     Dcap {},
+    Snp {
+        launch_digest: String,
+    },
 }
 
 const MEASUREMENT_POLICY_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -140,6 +153,8 @@ impl fmt::Debug for DcapMeasurements {
 #[derive(Clone, PartialEq)]
 pub enum MultiMeasurements {
     Dcap(DcapMeasurements),
+    /// SEV-SNP launch digest
+    Snp([u8; 48]),
     NoAttestation,
 }
 
@@ -147,6 +162,7 @@ impl fmt::Debug for MultiMeasurements {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Dcap(measurements) => f.debug_tuple("DCAP").field(measurements).finish(),
+            Self::Snp(digest) => f.debug_tuple("SNP").field(&hex::encode(digest)).finish(),
             Self::NoAttestation => f.write_str("NoAttestation"),
         }
     }
@@ -158,6 +174,11 @@ impl fmt::Debug for MultiMeasurements {
 pub enum ExpectedMeasurements {
     Image(DcapImageHashes),
     Dcap(HashMap<DcapMeasurementRegister, Vec<[u8; 48]>>),
+    /// SEV-SNP guests with this image, on trusted firmware and with Secure
+    /// TSC
+    SnpImage(SnpImageHashes),
+    /// Accepted SEV-SNP launch digests. `None` accepts any.
+    Snp(Option<Vec<[u8; 48]>>),
     NoAttestation,
 }
 
@@ -166,6 +187,8 @@ pub enum ExpectedMeasurements {
 enum ExpectedMeasurementsHeader {
     Image(Box<DcapImageHashes>),
     Dcap(HashMap<String, Vec<String>>),
+    SnpImage(SnpImageHashes),
+    Snp(Option<Vec<String>>),
     NoAttestation,
 }
 
@@ -186,6 +209,10 @@ impl ExpectedMeasurements {
                         )
                     })
                     .collect(),
+            ),
+            Self::SnpImage(image) => ExpectedMeasurementsHeader::SnpImage(image.clone()),
+            Self::Snp(digests) => ExpectedMeasurementsHeader::Snp(
+                digests.as_ref().map(|digests| digests.iter().map(hex::encode).collect()),
             ),
             Self::NoAttestation => ExpectedMeasurementsHeader::NoAttestation,
         };
@@ -214,6 +241,10 @@ impl ExpectedMeasurements {
                     })
                     .collect::<Result<_, MeasurementFormatError>>()?,
             ),
+            ExpectedMeasurementsHeader::SnpImage(image) => Self::SnpImage(image),
+            ExpectedMeasurementsHeader::Snp(digests) => {
+                Self::Snp(digests.map(decode_values).transpose()?)
+            }
             ExpectedMeasurementsHeader::NoAttestation => Self::NoAttestation,
         })
     }
@@ -283,6 +314,7 @@ impl MeasurementRecord {
                 AttestationType::DcapTdx | AttestationType::GcpTdx => {
                     ExpectedMeasurements::Dcap(HashMap::new())
                 }
+                AttestationType::SevSnp => ExpectedMeasurements::Snp(None),
             },
         }
     }
@@ -320,6 +352,7 @@ impl MeasurementPolicy {
             accepted_measurements: vec![
                 MeasurementRecord::allow_no_attestation(),
                 MeasurementRecord::allow_any_measurement(AttestationType::DcapTdx),
+                MeasurementRecord::allow_any_measurement(AttestationType::SevSnp),
             ],
         }
     }
@@ -375,6 +408,7 @@ impl MeasurementPolicy {
             .transpose()?
             .unwrap_or(match measurements {
                 MultiMeasurements::Dcap(_) => AttestationType::DcapTdx,
+                MultiMeasurements::Snp(_) => AttestationType::SevSnp,
                 MultiMeasurements::NoAttestation => AttestationType::None,
             });
 
@@ -403,15 +437,33 @@ impl MeasurementPolicy {
                                 known_gcp_firmware,
                             )
                         }
+                        ExpectedMeasurements::SnpImage(_) |
+                        ExpectedMeasurements::Snp(_) |
                         ExpectedMeasurements::NoAttestation => false,
                     }
                 }
+                MultiMeasurements::Snp(digest) => match &measurement_record.measurements {
+                    ExpectedMeasurements::Snp(expected) => {
+                        expected.as_ref().is_none_or(|expected| expected.contains(digest))
+                    }
+                    ExpectedMeasurements::SnpImage(image) => {
+                        compare_portable_snp_measurement(image, digest)
+                    }
+                    ExpectedMeasurements::Image(_) |
+                    ExpectedMeasurements::Dcap(_) |
+                    ExpectedMeasurements::NoAttestation => false,
+                },
                 MultiMeasurements::NoAttestation => {
                     matches!(measurement_record.measurements, ExpectedMeasurements::NoAttestation)
                 }
             })
             .map(|measurement_record| measurement_record.measurements.clone())
             .ok_or(AttestationError::MeasurementsNotAccepted)
+    }
+
+    /// Whether any record is for this attestation type
+    pub(crate) fn has_attestation_type(&self, attestation_type: AttestationType) -> bool {
+        self.accepted_measurements.iter().any(|record| record.attestation_type == attestation_type)
     }
 
     /// Whether or not we require attestation
@@ -576,11 +628,29 @@ impl MeasurementPolicy {
             // Support the format output by the attest-measure crate
             if record_json.get("attestation_type").is_none() && record_json.get("kind").is_some() {
                 match serde_json::from_value(record_json)? {
-                    MeasurementOutput::Portable { dcap } => {
+                    MeasurementOutput::Portable { dcap, snp } => {
                         measurement_policy.push(MeasurementRecord {
                             measurement_id: String::new(),
                             attestation_type: AttestationType::DcapTdx,
                             measurements: ExpectedMeasurements::Image(*dcap),
+                        });
+                        if let Some(image) = snp {
+                            measurement_policy.push(MeasurementRecord {
+                                measurement_id: String::new(),
+                                attestation_type: AttestationType::SevSnp,
+                                measurements: ExpectedMeasurements::SnpImage(image),
+                            });
+                        }
+                    }
+
+                    MeasurementOutput::Snp { launch_digest } => {
+                        let digest = hex::decode(launch_digest)?
+                            .try_into()
+                            .map_err(|_| MeasurementFormatError::BadLength)?;
+                        measurement_policy.push(MeasurementRecord {
+                            measurement_id: String::new(),
+                            attestation_type: AttestationType::SevSnp,
+                            measurements: ExpectedMeasurements::Snp(Some(vec![digest])),
                         });
                     }
 
@@ -620,12 +690,22 @@ impl MeasurementPolicy {
                                 >>()?,
                         )
                     }
+                    AttestationType::SevSnp => {
+                        let mut entries = measurements.iter();
+                        let (Some((name, entry)), None) = (entries.next(), entries.next()) else {
+                            return Err(MeasurementFormatError::BadSnpMeasurements);
+                        };
+                        if name != "launch_digest" {
+                            return Err(MeasurementFormatError::BadSnpMeasurements);
+                        }
+                        ExpectedMeasurements::Snp(Some(parse_measurement_entry(entry, name)?))
+                    }
                 },
                 (None, Some(image_hashes)) => match attestation_type {
                     AttestationType::DcapTdx | AttestationType::GcpTdx => {
                         ExpectedMeasurements::Image(image_hashes)
                     }
-                    AttestationType::None => {
+                    AttestationType::None | AttestationType::SevSnp => {
                         return Err(
                             MeasurementFormatError::DcapImageHashesUnsupportedAttestationType(
                                 record.attestation_type,
@@ -633,6 +713,10 @@ impl MeasurementPolicy {
                         );
                     }
                 },
+                // A misplaced launch digest must not accept every guest
+                (None, None) if attestation_type == AttestationType::SevSnp => {
+                    return Err(MeasurementFormatError::BadSnpMeasurements);
+                }
                 (None, None) => {
                     measurement_policy
                         .push(MeasurementRecord::allow_any_measurement(attestation_type));
@@ -787,6 +871,8 @@ pub enum MeasurementFormatError {
     NoExpectedValue(String),
     #[error("Measurement entry for register '{0}' has empty 'expected_any' list")]
     EmptyExpectedAny(String),
+    #[error("SEV-SNP measurements must have exactly one entry, named 'launch_digest'")]
+    BadSnpMeasurements,
     #[error("Measurement record has both 'measurements' and 'dcap_image_hashes' — set only one")]
     BothMeasurementsAndDcapImageHashes,
     #[error("Attestation type '{0}' does not support 'dcap_image_hashes'")]
@@ -1086,6 +1172,9 @@ mod tests {
                 (DcapMeasurementRegister::MRTD, vec![[0x66; 48], [0x77; 48]]),
                 (DcapMeasurementRegister::RTMR2, vec![[0x88; 48]]),
             ])),
+            ExpectedMeasurements::SnpImage(SnpImageHashes { uki_sha256: [0x99; 32] }),
+            ExpectedMeasurements::Snp(Some(vec![[0xaa; 48], [0xbb; 48]])),
+            ExpectedMeasurements::Snp(None),
             ExpectedMeasurements::NoAttestation,
         ];
 
@@ -1661,6 +1750,90 @@ mod removal_tests {
                         matches!(r.measurements, ExpectedMeasurements::Image(_)))
             );
         }
+    }
+
+    #[test]
+    fn snp_policies_accept_only_their_launch_digests() {
+        let policy = |json: serde_json::Value| {
+            MeasurementPolicy::from_json_bytes(serde_json::to_vec(&json).unwrap())
+        };
+        let accepts = |policy: &MeasurementPolicy, digest| {
+            policy.check_measurement(&MultiMeasurements::Snp(digest), None).is_ok()
+        };
+        let (first, second) = (hex::encode([1; 48]), hex::encode([2; 48]));
+
+        let from_attest = policy(serde_json::json!({"kind": "snp", "launch_digest": first}));
+        let record = policy(serde_json::json!([{
+            "attestation_type": "sev-snp",
+            "measurements": {"launch_digest": {"expected_any": [first, second]}},
+        }]));
+        let (from_attest, record) = (from_attest.unwrap(), record.unwrap());
+        assert!(accepts(&from_attest, [1; 48]) && !accepts(&from_attest, [2; 48]));
+        assert!(accepts(&record, [2; 48]) && !accepts(&record, [3; 48]));
+        assert!(record.check_measurement(&mock_dcap_measurements(), None).is_err());
+
+        let any = MeasurementPolicy::single_attestation_type(AttestationType::SevSnp);
+        assert!(accepts(&any, [3; 48]));
+        for json in [
+            serde_json::json!([{"attestation_type": "sev-snp"}]),
+            serde_json::json!([{"attestation_type": "sev-snp", "launch_digest": first}]),
+        ] {
+            assert!(policy(json).is_err());
+        }
+        assert!(accepts(&MeasurementPolicy::accept_anything(), [3; 48]));
+        assert!(!accepts(&MeasurementPolicy::tdx(), [3; 48]));
+
+        for measurements in [
+            serde_json::json!({}),
+            serde_json::json!({"0": {"expected": first}}),
+            serde_json::json!({"launch_digest": {"expected": first}, "0": {"expected": first}}),
+            serde_json::json!({"launch_digest": {"expected": "00"}}),
+        ] {
+            let record = serde_json::json!([{
+                "attestation_type": "sev-snp",
+                "measurements": measurements,
+            }]);
+            assert!(policy(record).is_err());
+        }
+    }
+
+    #[test]
+    fn portable_output_covers_both_tees() {
+        let hash = "00".repeat(48);
+        let policy = MeasurementPolicy::from_json_bytes(
+            serde_json::to_vec(&serde_json::json!({
+                "kind": "portable",
+                "dcap": {
+                    "uki_authenticode": hash,
+                    "kernel_authenticode": hash,
+                    "cmdline_hash": hash,
+                    "initrd_hash": hash,
+                    "gpt_disk_guid_hash": hash,
+                },
+                "snp": {"uki_sha256": "11".repeat(32)},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            &policy.accepted_measurements[..],
+            [
+                MeasurementRecord {
+                    attestation_type: AttestationType::DcapTdx,
+                    measurements: ExpectedMeasurements::Image(_),
+                    ..
+                },
+                MeasurementRecord {
+                    attestation_type: AttestationType::SevSnp,
+                    measurements: ExpectedMeasurements::SnpImage(SnpImageHashes {
+                        uki_sha256: [0x11, ..]
+                    }),
+                    ..
+                },
+            ]
+        ));
+        // No firmware is trusted yet
+        assert!(policy.check_measurement(&MultiMeasurements::Snp([1; 48]), None).is_err());
     }
 
     #[tokio::test]

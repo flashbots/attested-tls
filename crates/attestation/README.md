@@ -5,8 +5,8 @@ policy handling.
 
 This crate provides:
 
-- Attestation type detection (`none`, `dcap-tdx`, and `gcp-tdx`)
-- Attestation generation and verification for DCAP
+- Attestation type detection (`none`, `dcap-tdx`, `gcp-tdx`, and `sev-snp`)
+- Attestation generation and verification for DCAP and SEV-SNP
 - Parsing and evaluation of measurement policies
 
 ## Verification results
@@ -99,9 +99,11 @@ These are the attestation type names used in the measurements file.
 - `none` - No attestation provided
 - `gcp-tdx` - DCAP TDX on Google Cloud Platform
 - `dcap-tdx` - DCAP TDX (platform not specified)
+- `sev-snp` - AMD SEV-SNP on self-hosted QEMU
 
 Local detection checks TDX interfaces and uses Google Cloud metadata to identify GCP.
-Without TDX interfaces, no attestation is selected.
+Without TDX interfaces, it checks for `/dev/sev-guest`. Without either, no
+attestation is selected.
 
 In the case of attestation types `dcap-tdx` and `gcp-tdx`, a
 standard DCAP attestation is generated using the `configfs-tsm` linux filesystem
@@ -377,7 +379,53 @@ including an array mixed with records in the policy format described above:
 }
 ```
 
+If the output also has an `snp` image hash, it becomes a second record, which is
+described below.
+
 The `"kind": "dcap"` output is rejected because it only pins RTMR1 and RTMR2,
 leaving the other DCAP registers
 unconstrained. Use the portable output or an explicit measurement policy
 instead.
+
+### SEV-SNP
+
+An SEV-SNP guest has one measurement, the launch digest. It covers the firmware,
+the hash of the UKI, the vCPU count, the CPU model and the enabled SEV features.
+The guest must boot the UKI directly (`-kernel` with `kernel-hashes=on` in QEMU).
+
+A policy can list launch digests from `attest measure snp`:
+
+```JSON
+[
+  {
+    "attestation_type": "sev-snp",
+    "measurements": {
+      "launch_digest": { "expected": "<96 hex characters>" }
+    }
+  }
+]
+```
+
+The output of that command is also accepted as it is. Unlike a TDX record, an
+SEV-SNP record without `measurements` is an error.
+
+The `snp` image hash in the output of `attest measure portable` accepts the image
+on trusted firmware with any supported CPU model (EPYC-Milan, EPYC-Genoa and
+EPYC-Turin) and up to 512 vCPUs. It requires Secure TSC, because the host
+controls guest time without it. The trusted firmware is in
+[`assets/ovmf-snp`](assets/ovmf-snp/README.md).
+
+Every report must also meet these conditions, whatever the policy says:
+
+- The report has version 3 or newer and is signed by the chip's own key (VCEK).
+  Keys that belong to a cloud provider (VLEK) and hidden chip IDs are rejected.
+- AMD's root key, which is compiled in, certifies the VCEK for the chip and TCB
+  in the report, and AMD has not revoked the intermediate key.
+- The guest policy forbids debugging and migration, and the report is from
+  VMPL 0.
+- The reported, committed, current and launch TCB have at least the minimum SNP
+  and microcode versions for the processor in [`src/snp.rs`](src/snp.rs). Other
+  processors are rejected.
+
+The verifier fetches the VCEK and the revocation list from AMD
+(`kdsintf.amd.com`) and caches both in memory.
