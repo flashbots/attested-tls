@@ -201,8 +201,8 @@ impl SnpVerifier {
     ) -> Result<(MultiMeasurements, SnpEndorsements, u64), SnpError> {
         // Before the signature is checked anyone could have written the
         // report, so do not contact AMD for one we would reject anyway.
-        // shortcut: made-up chip IDs still cause one request each. Limit the
-        // rate if AMD starts to refuse requests from a public verifier.
+        // shortcut: made-up chip IDs can use up AMD's request limit. Before
+        // production use, let guests send their own VCEK.
         let (report, generation) = parse_report(raw_report)?;
         let anchors = anchors(generation)?;
         check_report(&report, expected_input_data)?;
