@@ -4,6 +4,7 @@ pub mod dcap;
 mod gcp;
 pub mod measurements;
 pub mod provider;
+mod snp;
 mod trusted_firmware;
 #[cfg(test)]
 use std::sync::OnceLock;
@@ -25,6 +26,7 @@ pub use parity_scale_codec::{Decode, Encode};
 pub use pccs::{CachePolicy, CollateralSource};
 use pccs::{Pccs, PccsError};
 use serde::{Deserialize, Serialize};
+pub use snp::{SnpEndorsements, SnpError};
 use thiserror::Error;
 use tokio::time::sleep;
 
@@ -32,6 +34,7 @@ use crate::{
     dcap::DcapVerificationError,
     gcp::{GcpFirmwareCache, GcpProvenanceChecker, GcpProvenanceError},
     measurements::{MeasurementFormatError, MeasurementPolicy},
+    snp::SnpVerifier,
 };
 
 #[cfg(test)]
@@ -83,6 +86,9 @@ impl AttestationExchangeMessage {
                     .map_err(DcapVerificationError::from)?;
                 Ok(Some(MultiMeasurements::from_dcap_qvl_quote(&quote)?))
             }
+            AttestationType::SevSnp => {
+                Ok(Some(snp::get_measurements(&attestation_evidence.quote)?))
+            }
         }
     }
 
@@ -108,6 +114,7 @@ impl TryFrom<attest_types::AttestationType> for AttestationType {
         match attestation_type {
             attest_types::AttestationType::GcpTdx => Ok(AttestationType::GcpTdx),
             attest_types::AttestationType::SelfHostedTdx => Ok(AttestationType::DcapTdx),
+            attest_types::AttestationType::SelfHostedSnp => Ok(AttestationType::SevSnp),
             _ => Err(AttestationError::AttestationTypeNotSupported),
         }
     }
@@ -121,6 +128,7 @@ impl TryFrom<AttestationType> for attest_types::AttestationType {
             AttestationType::None => Err(AttestationError::AttestationTypeNotAccepted),
             AttestationType::GcpTdx => Ok(attest_types::AttestationType::GcpTdx),
             AttestationType::DcapTdx => Ok(attest_types::AttestationType::SelfHostedTdx),
+            AttestationType::SevSnp => Ok(attest_types::AttestationType::SelfHostedSnp),
         }
     }
 }
@@ -137,6 +145,8 @@ pub enum AttestationType {
     /// DCAP TDX (no cloud platform specified)
     #[serde(alias = "qemu-tdx")] // To support legacy measurements file format
     DcapTdx,
+    /// AMD SEV-SNP on self-hosted QEMU
+    SevSnp,
 }
 
 impl AttestationType {
@@ -146,6 +156,7 @@ impl AttestationType {
             AttestationType::None => "none",
             AttestationType::GcpTdx => "gcp-tdx",
             AttestationType::DcapTdx => "dcap-tdx",
+            AttestationType::SevSnp => "sev-snp",
         }
     }
 
@@ -168,6 +179,9 @@ impl AttestationType {
             } else {
                 return Ok(AttestationType::DcapTdx);
             }
+        }
+        if snp::is_snp_available() {
+            return Ok(AttestationType::SevSnp);
         }
         Ok(AttestationType::None)
     }
@@ -264,7 +278,7 @@ impl AttestationGenerator {
             match self.attestation_type {
                 AttestationType::None => Ok(AttestationExchangeMessage::without_attestation()),
 
-                AttestationType::DcapTdx | AttestationType::GcpTdx => {
+                AttestationType::DcapTdx | AttestationType::GcpTdx | AttestationType::SevSnp => {
                     #[cfg(any(test, feature = "mock"))]
                     let platform = mock_platform_metadata(self.attestation_type)?;
                     #[cfg(not(any(test, feature = "mock")))]
@@ -272,7 +286,10 @@ impl AttestationGenerator {
                         attest_measure::platform::metadata_for(self.attestation_type.try_into()?)?;
                     Ok(AttestationExchangeMessage {
                         attestation_evidence: Some(AttestationEvidence {
-                            quote: dcap::create_dcap_attestation(input_data)?,
+                            quote: match self.attestation_type {
+                                AttestationType::SevSnp => snp::create_snp_attestation(input_data)?,
+                                _ => dcap::create_dcap_attestation(input_data)?,
+                            },
                             platform,
                         }),
                     })
@@ -327,12 +344,19 @@ pub struct EndorsementSnapshot {
     /// evidence carried its own or the platform has no DCAP leg. The bundle
     /// consumed, not a second copy: a cache can refresh between two fetches
     pub dcap: Option<QuoteCollateralV3>,
+    /// `Some` when the evidence was a SEV-SNP report
+    pub snp: Option<SnpEndorsements>,
 }
 
 impl EndorsementSnapshot {
     /// A verification that fetched one DCAP collateral bundle
     pub fn dcap(collateral: QuoteCollateralV3, at: u64) -> Self {
-        Self { at, dcap: Some(collateral) }
+        Self { at, dcap: Some(collateral), snp: None }
+    }
+
+    /// A verification that used certificates and a revocation list from AMD
+    pub fn snp(endorsements: SnpEndorsements, at: u64) -> Self {
+        Self { at, dcap: None, snp: Some(endorsements) }
     }
 }
 
@@ -347,7 +371,8 @@ impl EndorsementSnapshot {
 /// [RFC 9334]: https://www.rfc-editor.org/rfc/rfc9334.html
 #[derive(Clone, Debug)]
 pub struct VerifiedAttestation {
-    /// MRTD and RTMR0–3 from the DCAP or GCP quote.
+    /// MRTD and RTMR0–3 from the DCAP or GCP quote, or the SEV-SNP launch
+    /// digest.
     pub measurements: MultiMeasurements,
     /// The reference measurements from the policy record that matched this
     /// attestation. This is populated by [`AttestationVerifier`], after the
@@ -372,6 +397,8 @@ pub struct AttestationVerifier {
     known_gcp_firmware: GcpFirmwareCache,
     /// Cached PPIDs that have a valid GCP host-registry document
     gcp_provenance_checker: GcpProvenanceChecker,
+    /// Verifies SEV-SNP reports, with cached AMD certificates
+    snp_verifier: SnpVerifier,
     /// Dynamic measurement policy to re-fetch from file or URL
     dynamic_measurement_policy: Option<String>,
 }
@@ -413,6 +440,7 @@ impl AttestationVerifierBuilder {
             internal_pccs: Pccs::new(self.collateral_source, self.cache_policy),
             known_gcp_firmware: GcpFirmwareCache::new(),
             gcp_provenance_checker: GcpProvenanceChecker::new(),
+            snp_verifier: SnpVerifier::default(),
             dynamic_measurement_policy: self.dynamic_measurement_policy,
         };
 
@@ -491,6 +519,7 @@ impl AttestationVerifier {
             ),
             known_gcp_firmware: GcpFirmwareCache::new(),
             gcp_provenance_checker: GcpProvenanceChecker::new(),
+            snp_verifier: SnpVerifier::default(),
             dynamic_measurement_policy: None,
         }
     }
@@ -509,6 +538,7 @@ impl AttestationVerifier {
             ),
             known_gcp_firmware: GcpFirmwareCache::new(),
             gcp_provenance_checker: GcpProvenanceChecker::new(),
+            snp_verifier: SnpVerifier::default(),
             dynamic_measurement_policy: None,
         }
     }
@@ -530,6 +560,7 @@ impl AttestationVerifier {
             ),
             known_gcp_firmware: GcpFirmwareCache::new(),
             gcp_provenance_checker: GcpProvenanceChecker::new(),
+            snp_verifier: SnpVerifier::default(),
             dynamic_measurement_policy: None,
         }
     }
@@ -593,6 +624,22 @@ impl AttestationVerifier {
                     self.gcp_provenance_checker.verify_provenance(quote).await?;
                 }
                 verified
+            }
+            AttestationType::SevSnp => {
+                let attestation_evidence = attestation_exchange_message
+                    .attestation_evidence
+                    .as_ref()
+                    .ok_or(AttestationError::AttestationTypeNotAccepted)?;
+                self.check_snp_accepted()?;
+                let (measurements, endorsements, at) = self
+                    .snp_verifier
+                    .verify(attestation_evidence.quote.clone(), expected_input_data)
+                    .await?;
+                VerifiedAttestation {
+                    measurements,
+                    expected_measurements: None,
+                    endorsements: EndorsementSnapshot::snp(endorsements, at),
+                }
             }
         };
 
@@ -744,6 +791,33 @@ impl AttestationVerifier {
                 }
                 verified
             }
+            AttestationType::SevSnp => {
+                let report = &attestation_exchange_message
+                    .attestation_evidence
+                    .as_ref()
+                    .ok_or(AttestationError::AttestationTypeNotAccepted)?
+                    .quote;
+                self.check_snp_accepted()?;
+                let (measurements, endorsements, at) = match archived {
+                    None => self.snp_verifier.verify_sync(report, expected_input_data)?,
+                    Some(snapshot) => {
+                        let endorsements =
+                            snapshot.snp.clone().ok_or(SnpError::ArchivedWithoutEndorsements)?;
+                        let measurements = snp::verify_archived(
+                            report,
+                            expected_input_data,
+                            &endorsements,
+                            snapshot.at,
+                        )?;
+                        (measurements, endorsements, snapshot.at)
+                    }
+                };
+                VerifiedAttestation {
+                    measurements,
+                    expected_measurements: None,
+                    endorsements: EndorsementSnapshot::snp(endorsements, at),
+                }
+            }
         };
 
         // Do a measurement / attestation type policy check
@@ -780,6 +854,16 @@ impl AttestationVerifier {
         tracing::debug!("Verification successful");
         verified.expected_measurements = Some(matched_measurements);
         Ok(Some(verified))
+    }
+
+    /// Reject SEV-SNP reports early if no policy record is for them, so
+    /// that peers cannot make other verifiers send requests to AMD
+    fn check_snp_accepted(&self) -> Result<(), AttestationError> {
+        if self.measurement_policy_read().policy.has_attestation_type(AttestationType::SevSnp) {
+            Ok(())
+        } else {
+            Err(AttestationError::AttestationTypeNotAccepted)
+        }
     }
 
     /// Whether we allow no remote attestation
@@ -1011,6 +1095,8 @@ pub enum AttestationError {
     QuoteGeneration(#[from] tdx_attest::TdxAttestError),
     #[error("DCAP verification: {0}")]
     DcapVerification(#[from] DcapVerificationError),
+    #[error("SEV-SNP: {0}")]
+    Snp(#[from] SnpError),
     #[error("GCP provenance: {0}")]
     GcpProvenance(#[from] GcpProvenanceError),
     #[error("Attestation type not supported")]
@@ -1494,5 +1580,30 @@ mod unsupported_platform_tests {
             AttestationExchangeMessage::without_attestation().attestation_type().unwrap(),
             AttestationType::None
         );
+    }
+
+    #[tokio::test]
+    async fn snp_reports_need_an_snp_policy_before_anything_is_fetched() {
+        let message = AttestationExchangeMessage {
+            attestation_evidence: Some(AttestationEvidence {
+                quote: vec![],
+                platform: mock_platform_metadata(AttestationType::SevSnp).unwrap(),
+            }),
+        };
+        let verify = |policy| AttestationVerifier::builder(policy).build();
+
+        let verifier = verify(MeasurementPolicy::tdx());
+        for result in [
+            verifier.verify_attestation(message.clone(), [0; 64]).await,
+            verifier.verify_attestation_sync(message.clone(), [0; 64]),
+        ] {
+            assert!(matches!(result, Err(AttestationError::AttestationTypeNotAccepted)));
+        }
+
+        let verifier = verify(MeasurementPolicy::single_attestation_type(AttestationType::SevSnp));
+        assert!(matches!(
+            verifier.verify_attestation(message, [0; 64]).await,
+            Err(AttestationError::Snp(SnpError::ReportLength(0)))
+        ));
     }
 }
